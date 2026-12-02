@@ -425,11 +425,21 @@ def load_starts(re=RE, n=N, start_set="attractor"):
         return {k: data[k] for k in data.files}
 
 
+def check_seeds(seeds, count, start_set="attractor"):
+    """Refuse a seed that is not one of the `count` saved starts.
+
+    numpy would wrap a negative one round to the end of the set, and a sweep
+    would find out about one past the end only when its group came up.
+    """
+    bad = [seed for seed in seeds if not 0 <= seed < count]
+    if bad:
+        raise SystemExit(f"seed {bad[0]} out of range: {count} {start_set} starts saved (0 to {count - 1})")
+
+
 def start_state(seed, re=RE, n=N, dtype=jnp.float32, start_set="attractor"):
     """Start `seed` from a saved set."""
     starts = load_starts(re, n, start_set)["omega_hat"]
-    if not 0 <= seed < len(starts):
-        raise SystemExit(f"seed {seed} out of range: {len(starts)} {start_set} starts saved")
+    check_seeds([seed], len(starts), start_set)
     return jnp.asarray(starts[seed], complex_dtype(dtype))
 
 

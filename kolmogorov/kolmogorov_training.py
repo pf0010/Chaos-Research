@@ -75,6 +75,13 @@ def obs_scaling(flow, kind, stats=None):
     """(mean, std) of the observation under no control, from the starts file."""
     if stats is None:
         stats = load_starts(flow.re, flow.n)
+    missing = [k for k in (f"obs_{kind}_mean", f"obs_{kind}_std") if k not in stats]
+    if missing:
+        raise SystemExit(
+            f"no observation statistics ({', '.join(missing)}) with the starts; `kolmogorov_measure.py "
+            "starts` writes the file without them, so run `.venv/bin/python "
+            "kolmogorov/kolmogorov_measure.py stats` after it"
+        )
     mean = jnp.asarray(stats[f"obs_{kind}_mean"], flow.dtype)
     std = jnp.asarray(stats[f"obs_{kind}_std"], flow.dtype)
     return mean, jnp.where(std > 0, std, 1.0)
@@ -298,6 +305,8 @@ class KolmogorovRun(NamedTuple):
             history=self.history[:rows],
             windows=np.minimum(self.windows, whole),
             steps=np.minimum(self.steps, steps),
+            # a lane that went non-finite after this cut ends did not in it
+            dead=np.where(self.dead < whole, self.dead, -1),
             snaps=None if self.snaps is None else self.snaps[keep],
             snap_windows=None if self.snap_windows is None else self.snap_windows[keep],
             end=None,

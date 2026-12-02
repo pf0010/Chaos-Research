@@ -42,6 +42,7 @@ from params import (
 from training import (
     SOFTNESS,
     U_REF,
+    duration_steps,
     effort_penalty,
     final_state_sensitivity,
     init_policy_params,
@@ -1264,16 +1265,30 @@ def plot_success_by_start(path, save=False, threshold=SUCCESS_THRESHOLD):
 OCCUPANCY_BIN_WIDTH = 0.05
 
 
-def zero_forcing_success(starts, horizon, integrator=rk4_step):
-    """Each start's success with no control at all: the baseline to beat."""
-    starts = np.asarray(starts, dtype=float)
-    zeros = np.zeros(len(starts))
-    steps = round(horizon / (LYAPUNOV_EXP * DT))
-    traj, _ = rollout_numpy_batched(
-        starts, np.zeros_like(starts), zeros, steps=steps, integrator=integrator
-    )
+def zero_forcing_success(starts, steps, integrator=rk4_step):
+    """Each start's success with no control at all: the baseline to beat.
 
-    return success_fraction(traj)
+    `steps` is the step counts to score at, and the result {count: one success
+    per start}. Step counts rather than a duration, because a controlled run
+    is scored over training.duration_steps -- its duration counted in whole
+    windows -- which is not round(duration / unit) and moves with the
+    lookahead; the baseline has to cover exactly the steps the run it is set
+    against did. One rollout to the longest count serves them all, each read
+    off as a prefix of it.
+    """
+    starts = np.asarray(starts, dtype=float)
+    longest = max(steps)
+    traj, _ = rollout_numpy_batched(
+        starts,
+        np.zeros_like(starts),
+        np.zeros(len(starts)),
+        steps=longest,
+        integrator=integrator,
+    )
+    # the success of the first n+1 states, for every n at once
+    ahead = np.cumsum(traj[..., 0] > 0, axis=0) / np.arange(1, longest + 2)[:, None]
+
+    return {count: ahead[count] for count in steps}
 
 
 def plot_occupancy_histogram(path, save=False):
@@ -1324,7 +1339,17 @@ def plot_occupancy_histogram(path, save=False):
         starts = list(
             dict.fromkeys(tuple(_parsed("initial_condition", r)) for r in page_rows)
         )
-        baseline = zero_forcing_success(starts, horizon, integrator)
+        # the steps each panel's runs were scored over: the same duration is a
+        # slightly different count for each lookahead (training.duration_steps)
+        panel_steps = {}
+        for line, group in lines.items():
+            lookahead = float(_parsed("lookahead", group[0]))
+            panel_steps[line] = duration_steps(
+                horizon, lookahead, round(lookahead / (LYAPUNOV_EXP * DT))
+            )
+        baselines = zero_forcing_success(
+            starts, sorted(set(panel_steps.values())), integrator
+        )
 
         # a panel per setting: outlines that all pile into the top bin draw
         # over one another, and the one drawn last hides the rest
@@ -1344,6 +1369,7 @@ def plot_occupancy_histogram(path, save=False):
         for i, (ax, (line, group)) in enumerate(zip(grid, lines.items())):
             label = _setting_label(dict(zip(overlaid, line))) or "controlled"
             successes = [float(row["success"]) for row in group]
+            baseline = baselines[panel_steps[line]]
             ax.hist(
                 baseline,
                 bins=bins,
@@ -1391,7 +1417,7 @@ def plot_occupancy_histogram(path, save=False):
             fig.suptitle(title)
 
         print(
-            f"occupancy over {horizon:g} LT: zero forcing mean {baseline.mean():.4f}"
+            f"occupancy over {horizon:g} LT: zero forcing mean {np.mean(list(baselines.values())):.4f}"
             + "".join(
                 f", {_setting_label(dict(zip(overlaid, line))) or 'controlled'} mean "
                 f"{np.mean([float(r['success']) for r in group]):.4f}"
@@ -1602,9 +1628,9 @@ def plot_sweep_metric(
 
         # sharex hides tick labels everywhere but the bottom row, so the panels
         # in a column that the grid leaves short would otherwise lose their x axis
-        for column in range(n_cols):
+        for first in range(n_cols):
             visible = [
-                i for i in range(column, len(panels), n_cols) if grid[i].get_visible()
+                i for i in range(first, len(panels), n_cols) if grid[i].get_visible()
             ]
 
             if visible:

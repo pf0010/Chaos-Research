@@ -41,7 +41,9 @@ Anything not swept keeps its default unless the matching flag below sets it.
 
 Every point starts at a random point on the attractor unless initial_condition
 is set. seed picks which random point; left alone, one seed is drawn and shared
-by the whole grid, so its points differ only in what was swept. initial_condition
+by the whole grid, so its points differ only in what was swept. The seed also
+draws the law each run starts from (a given start takes seed 0 for it), so a
+sweep with its seed given repeats. initial_condition
 writes its three components with |, and any of them may be a range:
 `ic=0|1|1.05,2|0|0.5` names two starts and `ic=0:1:0.25|1|1.05` draws a line of
 five along x. Either way the starts ride the batch axis, so an ensemble costs
@@ -98,6 +100,7 @@ from params import (
     csv_value,
     defaults,
     draw_seed,
+    law_seed,
     parse_axis,
     resolve_start,
     stem,
@@ -330,6 +333,9 @@ def train_group(group, device, dtype, use_graph):
         device=device,
         dtype=dtype,
         use_graph=use_graph,
+        # each lane's first law from its own seed, so a sweep repeats and
+        # lanes sharing a seed differ only in what was swept
+        law_seed=[law_seed(values["seed"]) for values in heads],
         verbose=True,
     )
 

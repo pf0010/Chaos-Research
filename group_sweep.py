@@ -113,7 +113,7 @@ def per_start_means(rows, column):
     starts = defaultdict(list)
 
     for row in rows:
-        starts[row["initial_condition"]].append(row[column])
+        starts[row.get("initial_condition")].append(row[column])
 
     return [statistics.mean(v) for v in starts.values()]
 
@@ -294,7 +294,7 @@ def pair(rows, params, by, column, has_u):
         s["success_diff_frac_pos"] = sum(d > 0 for d in diffs) / len(diffs)
         s["success_diff_ci95"] = ci95(
             per_start_means(
-                [{"initial_condition": a["initial_condition"], "d": d} for (a, _), d in zip(runs, diffs)],
+                [{"initial_condition": a.get("initial_condition"), "d": d} for (a, _), d in zip(runs, diffs)],
                 "d",
             )
         )

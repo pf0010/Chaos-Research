@@ -18,6 +18,8 @@ stitched from those steps is what is scored and drawn.
 
 The start is -ic if given, otherwise a random point on the attractor drawn from
 -seed (itself drawn and printed when not given, so any run can be repeated).
+The seed also draws the law the first window starts from; a run from -ic takes
+seed 0 for it.
 
 Plotting a finished sweep is sweep.py's job: `python sweep.py -sc`.
 
@@ -42,6 +44,7 @@ from params import (
     DEFAULT_EFFORT_WEIGHT,
     DEFAULT_ITERS,
     SWEEPABLE,
+    law_seed,
     resolve,
     resolve_start,
 )
@@ -207,6 +210,7 @@ if __name__ == "__main__":
             device=args.device,
             dtype=torch.float64 if args.fp64 else None,
             use_graph=not args.no_graph,
+            law_seed=law_seed(seed),
         )
 
         shared = dict(

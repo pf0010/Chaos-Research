@@ -158,6 +158,18 @@ def test_batched_adam_resets_lanes_independently():
     assert kept.abs().sum() > 0
 
 
+def test_a_zero_learning_rate_lane_ignores_a_non_finite_gradient():
+    """A lane sitting out keeps its law whatever its gradient is; 0 * nan would wipe it."""
+    p = [torch.ones(2, 3, dtype=torch.float64, requires_grad=True)]
+    opt = BatchedAdam(p, [torch.tensor([[0.05], [0.0]], dtype=torch.float64)])
+
+    p[0].grad = torch.tensor([[1.0] * 3, [float("nan")] * 3], dtype=torch.float64)
+    opt.step()
+
+    assert torch.equal(p[0][1], torch.ones(3, dtype=torch.float64)), p[0][1]
+    assert (p[0][0] < 1).all(), p[0][0]
+
+
 def test_numpy_moments_match_the_scalar_loop():
     """The batched accumulation is the same accumulation, one point at a time."""
     rng = np.random.default_rng(1)
@@ -333,6 +345,48 @@ def test_mixed_windows_match_their_own_runs():
             **common,
         )
 
+        assert (w[i] - w_one[0]).abs().max() < 1e-12, (horizon, w[i], w_one[0])
+        assert (b[i] - b_one[0]).abs().max() < 1e-12, (horizon, b[i], b_one[0])
+
+
+def test_a_short_lane_is_not_integrated_past_its_window():
+    """A lane whose law would blow up past its own window still trains on its window.
+
+    The first lane's law is unstable: finite over its own 0.1 Lyapunov times,
+    non-finite well before the 2 the batch runs to. Integrated on to there its
+    tail would be masked out of the loss and still return a nan gradient, so
+    it is held at the end of its window instead, and has to come out exactly
+    as it does alone.
+    """
+    horizons = [0.1, 2.0]
+    w0 = torch.tensor([[30.0, 0.0, 0.0], [0.05, -0.02, 0.01]], dtype=torch.float64)
+    b0 = torch.zeros(2, dtype=torch.float64)
+    common = dict(
+        iters=3,
+        penalize_effort=True,
+        effort_horizon=None,
+        learning_rate=0.05,
+        device="cpu",
+        dtype=torch.float64,
+        use_graph=False,
+    )
+
+    # the premise: left to run, the unstable lane does leave the reals
+    steps = [round(h / (LYAPUNOV_EXP * DT)) for h in horizons]
+    with np.errstate(all="ignore"):
+        free, _ = rollout_numpy_batched(
+            (0, 1, 1.05), w0[:1].numpy(), b0[:1].numpy(), steps=steps[1]
+        )
+    assert np.isfinite(free[: steps[0] + 1]).all() and not np.isfinite(free).all()
+
+    w, b, _, _ = train_policy_batched(batch=2, horizon=horizons, init=(w0, b0), **common)
+
+    for i, horizon in enumerate(horizons):
+        w_one, b_one, _, _ = train_policy_batched(
+            batch=1, horizon=horizon, init=(w0[i : i + 1], b0[i : i + 1]), **common
+        )
+
+        assert torch.isfinite(w[i]).all() and torch.isfinite(b[i]), (horizon, w[i])
         assert (w[i] - w_one[0]).abs().max() < 1e-12, (horizon, w[i], w_one[0])
         assert (b[i] - b_one[0]).abs().max() < 1e-12, (horizon, b[i], b_one[0])
 
@@ -629,6 +683,32 @@ def test_random_start_is_reproducible():
         return
 
     raise AssertionError("a given start and a seed together should have been refused")
+
+
+def test_a_seeded_first_law_repeats_alone_or_in_a_batch():
+    """A lane's seed alone decides its first law: not the global RNG, not its batch."""
+    torch.manual_seed(1)
+    w, b = (p.detach() for p in init_policy_params(3, seeds=[5, 6, 5]))
+    torch.manual_seed(2)
+    w_one, b_one = (p.detach() for p in init_policy_params(1, seeds=[5]))
+
+    assert torch.equal(w[0], w[2]) and torch.equal(b[0], b[2])
+    assert torch.equal(w[0], w_one[0]) and torch.equal(b[0], b_one[0])
+    assert not torch.equal(w[0], w[1])
+
+    # and so a seeded run is the same run twice
+    runs = []
+
+    for global_seed in (3, 4):
+        torch.manual_seed(global_seed)
+        runs.append(
+            train_receding_horizon(
+                window=1.0, duration=1.0, stride=ONE_LT, law_seed=[5], **RECEDING
+            ).lane(0)
+        )
+
+    _same_run(*runs)
+    assert np.array_equal(runs[0].init_w, w_one[0].numpy())
 
 
 def test_a_range_stops_at_its_stop():

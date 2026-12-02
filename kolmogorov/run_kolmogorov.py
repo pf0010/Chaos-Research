@@ -32,7 +32,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from kolmogorov import LYAPUNOV_TIME, STARTS_DIR, Kolmogorov, load_starts
+from kolmogorov import LYAPUNOV_TIME, STARTS_DIR, Kolmogorov, check_seeds, load_starts
 from kolmogorov_training import (
     DEFAULT_CHUNK,
     KPARAMS,
@@ -91,6 +91,7 @@ def main(argv=None):
     ctrl = Controller(flow, window=args.lookahead, stride=args.stride, iters=args.iters,
                       chunk=None if args.chunk == 0 else args.chunk, obs=args.obs)
     starts = load_starts(flow.re, flow.n, args.start_set)
+    check_seeds([args.seed], len(starts["omega_hat"]), args.start_set)
     start = jnp.asarray(starts["omega_hat"][args.seed], flow.cdtype)
     print(f"{flow.describe()}; start {args.seed}; window {ctrl.seg} steps (K={ctrl.K}×M={ctrl.M}), "
           f"stride {ctrl.stride}, iters {ctrl.iters}")

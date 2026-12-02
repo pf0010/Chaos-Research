@@ -36,12 +36,41 @@ U_REF = 60.0
 INIT_SCALE = 0.1
 
 
-def init_policy_params(batch=None, device="cpu", dtype=torch.float64, scale=INIT_SCALE):
+def init_policy_params(
+    batch=None, device="cpu", dtype=torch.float64, scale=INIT_SCALE, seeds=None
+):
     """Draw w and b from N(0, scale²), independently per lane.
 
     Drawn in float64 on the CPU and moved afterwards, so a given torch seed
     gives the same starting law whatever device or dtype the run lands on.
+
+    `seeds`, one per lane, gives each lane a generator of its own. Its law then
+    depends on its seed alone -- not on the global torch RNG, and not on which
+    lanes share its batch -- so a seeded run repeats, and a lane trained alone
+    starts from the law it has in a grid. Without `seeds` the draw is from the
+    global RNG.
     """
+    if seeds is not None:
+        seeds = list(seeds)
+
+        if len(seeds) != batch:
+            raise ValueError(f"{len(seeds)} seeds for a batch of {batch}")
+
+        draws = torch.stack(
+            [
+                torch.randn(
+                    4,
+                    dtype=torch.float64,
+                    generator=torch.Generator().manual_seed(int(seed)),
+                )
+                for seed in seeds
+            ]
+        )
+        w = (scale * draws[:, :3]).to(device, dtype)
+        b = (scale * draws[:, 3]).to(device, dtype)
+
+        return w.requires_grad_(), b.requires_grad_()
+
     shape = () if batch is None else (batch,)
 
     w = (scale * torch.randn((*shape, 3), dtype=torch.float64)).to(device, dtype)
@@ -76,9 +105,12 @@ def soft_step(x, softness=SOFTNESS):
 def masked_mean(values, mask):
     """Mean down the time axis over the entries `mask` keeps.
 
-    torch.where rather than a multiply by 0/1: a lane that has been integrated
-    past its own window contributes exactly zero even if its tail went
-    non-finite, where 0 * nan would have poisoned the whole batch's gradient.
+    torch.where rather than a multiply by 0/1, so an entry the mask drops
+    contributes exactly zero to the value whatever it holds. That protects the
+    value only: a zero cotangent sent back through a non-finite state still
+    comes out nan, so the entries must be finite for the gradient to be.
+    WindowTrainer sees to that by holding a lane at its last state past its own
+    window rather than integrating it on.
     """
     return torch.where(mask, values, 0.0).sum(0) / mask.sum(0)
 
@@ -211,7 +243,11 @@ class BatchedAdam:
             avg_sq.mul_(self.beta2).addcmul_(p.grad, p.grad, value=1 - self.beta2)
 
             denom = (avg_sq / correction2).sqrt().add_(self.eps)
-            p.sub_(lr * (avg / correction1) / denom)
+            update = lr * (avg / correction1) / denom
+            # a learning rate of zero leaves the law exactly where it was even
+            # when the gradient is non-finite, where 0 * nan would have wiped
+            # it -- which is how a lane that is sitting out stays put
+            p.sub_(torch.where(lr > 0, update, torch.zeros_like(update)))
 
 
 def _as_batch(value, batch, device, dtype):
@@ -296,7 +332,7 @@ class WindowTrainer:
         use_moments = penalize_effort and not pathwise.all()
 
         if uniform:
-            task_mask = effort_mask = None
+            task_mask = effort_mask = alive = None
         else:
             ticks = torch.arange(steps + 1, device=device).unsqueeze(-1)
             lanes = torch.as_tensor(lane_steps, device=device).unsqueeze(0)
@@ -305,6 +341,8 @@ class WindowTrainer:
             # over the controls at 0..steps-1, so the two windows differ by one
             task_mask = ticks <= lanes
             effort_mask = ticks[:-1] < lanes
+            # per step, (B, 1): whether the lane is still inside its own window
+            alive = effort_mask.unsqueeze(-1).unbind(0)
 
         lam = _as_batch(effort_weight, batch, device, dtype)
 
@@ -325,13 +363,33 @@ class WindowTrainer:
         )
         self.step_index = step_index = torch.zeros(1, dtype=torch.long, device=device)
 
+        def policy(state):
+            return linear_policy((w, b), state)
+
+        def rollout():
+            if alive is None:
+                return rollout_torch(
+                    state0, policy, steps=steps, integrator=integrator
+                )
+
+            # a lane past its own window is held where it ended rather than
+            # integrated on to the longest one. The mask already drops those
+            # steps from the loss, but only from its value: were the tail to go
+            # non-finite, the zero cotangent sent back through it would return
+            # nan and take the lane's whole gradient with it (masked_mean)
+            state = state0
+            traj = [state]
+
+            for inside in alive:
+                moved, _ = integrator(state, policy)
+                state = torch.where(inside, moved, state)
+
+                traj.append(state)
+
+            return torch.stack(traj)
+
         def iteration():
-            traj = rollout_torch(
-                state0,
-                lambda s: linear_policy((w, b), s),
-                steps=steps,
-                integrator=integrator,
-            )
+            traj = rollout()
             task = task_loss(traj, mask=task_mask)
 
             if use_moments:
@@ -639,6 +697,7 @@ def train_receding_horizon(
     dtype=None,
     use_graph=True,
     init=None,
+    law_seed=None,
     record_params=False,
     verbose=False,
 ):
@@ -666,6 +725,10 @@ def train_receding_horizon(
     lane, as in train_policy_batched; `stride` is shared. A lane that runs out
     of windows first sits out the rest with a learning rate of zero, which
     leaves its law exactly where it was.
+
+    The first law is `init` if given. Otherwise it is drawn, lane by lane from
+    `law_seed` -- one seed per lane, so a run repeats and a lane starts from the
+    same law alone as in a batch -- or from the global torch RNG without it.
     """
     unit = LYAPUNOV_EXP * DT
     windows_lt = np.broadcast_to(np.asarray(window, dtype=float), (batch,))
@@ -702,7 +765,9 @@ def train_receding_horizon(
     # drawn here rather than inside the first window, so the run can say what
     # it started from -- the same draw train_policy_batched would have made
     if init is None:
-        init = tuple(p.detach().numpy() for p in init_policy_params(batch))
+        init = tuple(
+            p.detach().numpy() for p in init_policy_params(batch, seeds=law_seed)
+        )
 
     init_w, init_b = (np.asarray(p, dtype=float).copy() for p in init)
 
@@ -798,6 +863,7 @@ def train_receding_prefixes(
     dtype=None,
     use_graph=True,
     init=None,
+    law_seed=None,
     record_params=False,
     verbose=False,
 ):
@@ -829,6 +895,7 @@ def train_receding_prefixes(
         dtype=dtype,
         use_graph=use_graph,
         init=init,
+        law_seed=law_seed,
         record_params=record_params,
         verbose=verbose,
     )
@@ -902,8 +969,13 @@ def train_policy(
     device=None,
     dtype=None,
     use_graph=True,
+    law_seed=None,
 ):
-    """One receding-horizon run, as a batch of one: its RecedingRun, batch axis dropped."""
+    """One receding-horizon run, as a batch of one: its RecedingRun, batch axis dropped.
+
+    `law_seed` seeds the first law, so the run repeats; without it the law is
+    drawn from the global torch RNG.
+    """
     return train_receding_horizon(
         state0=state0,
         batch=1,
@@ -918,6 +990,7 @@ def train_policy(
         device=device,
         dtype=dtype,
         use_graph=use_graph,
+        law_seed=None if law_seed is None else [law_seed],
         record_params=record_params,
         verbose=verbose,
     ).lane(0)

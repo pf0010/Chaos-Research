@@ -86,6 +86,8 @@ def cmd_starts(args):
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(path, omega_hat=states, burn=args.burn, dt=flow.dt, dtype="float64")
     print(f"{args.count} starts burned in {args.burn} tu (fp64) in {time.time() - t:.0f}s -> {path}")
+    # the file is written afresh, so the statistics `stats` keeps in it are gone
+    print("run `stats` next: the observation scaling training reads is stored with the starts")
 
 
 def _bursts(D, threshold, dt_record):

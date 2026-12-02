@@ -353,6 +353,15 @@ def resolve_start(values):
     return random_attractor_state(np.random.default_rng(seed)), seed
 
 
+def law_seed(seed):
+    """The seed a run's first law is drawn from: its start's.
+
+    A run from a given start has no seed and takes 0, so it too begins from the
+    same law every time, and an ensemble of given starts shares one.
+    """
+    return 0 if seed is None else int(seed)
+
+
 def draw_seed():
     """A fresh seed, small enough to read off a caption and type back in."""
     import numpy as np

@@ -278,8 +278,16 @@ def plot_sweep_metric(path, save=False):
                         ls="--", label="no control")
         axes[1].axhline(np.mean([float(r["uncontrolled_burst_rate"]) for r in page_rows]), color=UNCONTROLLED_COLOR,
                         ls="--", label="no control")
+        # a log axis silently drops λ = 0, the unpenalized run; when the sweep
+        # has one, the axis is linear from 0 to the smallest positive λ instead
+        lams = sorted({float(r["effort_weight"]) for r in page_rows})
+        positive = [x for x in lams if x > 0]
         for ax, ylabel in zip(axes, ("mean success (time D < D*)", "bursts (D* crossings) per T_L", "mean ‖a‖")):
-            ax.set_xscale("log")
+            if lams[0] > 0:
+                ax.set_xscale("log")
+            elif positive:
+                ax.set_xscale("symlog", linthresh=positive[0])
+                ax.set_xlim(left=0)
             ax.set_xlabel("λ")
             ax.set_ylabel(ylabel)
             ax.grid(alpha=0.25)

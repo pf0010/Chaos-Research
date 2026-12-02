@@ -167,14 +167,16 @@ def test_laminar_state_is_a_fixed_point():
 
 # -- Phase 3: the window gradient ---------------------------------------------
 
-from kolmogorov import load_starts  # noqa: E402
+from kolmogorov import check_seeds, load_starts  # noqa: E402
 from kolmogorov_training import (  # noqa: E402
     Controller,
+    KolmogorovRun,
     adam_init,
     adam_update,
     burst_rate,
     init_params,
     lane_metrics,
+    obs_scaling,
     success,
     train_receding_horizon,
     train_receding_prefixes,
@@ -390,6 +392,36 @@ def test_a_lane_that_blows_up_is_not_scored_on_its_quiet_start():
     # and the csv's columns, which are read off one lane's own steps
     m = lane_metrics(D[:, 1], np.zeros((10, 4)), 0.2, 0.01)
     assert m["success"] == 0.2 and m["burst_rate"] > 0, m
+
+
+def test_a_cut_before_a_blow_up_is_not_dead():
+    """`dead` on a shorter duration read off a run is that duration's own."""
+    run = KolmogorovRun(
+        W=np.zeros((6, 1, 4, 8)), b=np.zeros((6, 1, 4)), D=np.zeros((31, 1)), a=np.zeros((31, 1, 4)),
+        history=np.zeros((12, 1, 4)), windows=np.array([6]), steps=np.array([30]), seg=20, stride=5,
+        iters=2, dt=0.01, dead=np.array([3]),
+    )
+    assert run.cut(15).dead.tolist() == [-1]  # windows 0..2: it had not happened yet
+    assert run.cut(20).dead.tolist() == [3]
+    assert run._replace(dead=np.array([-1])).cut(20).dead.tolist() == [-1]
+
+
+def test_bad_seeds_and_missing_statistics_are_refused():
+    check_seeds([0, 7], 8)
+
+    for seeds in ([-1], [8], [0, 9]):
+        try:
+            check_seeds(seeds, 8)
+        except SystemExit:
+            continue
+        raise AssertionError(f"seeds {seeds} of 8 starts should have been refused")
+
+    try:
+        obs_scaling(Kolmogorov(dtype=F64), "speed", stats={"omega_hat": np.zeros(1)})
+    except SystemExit as err:
+        assert "stats" in str(err), err
+    else:
+        raise AssertionError("a starts file without observation statistics should have been refused")
 
 
 if __name__ == "__main__":

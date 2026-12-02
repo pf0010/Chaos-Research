@@ -34,7 +34,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from kolmogorov import ROOT, Kolmogorov, load_starts
+from kolmogorov import ROOT, Kolmogorov, check_seeds, load_starts
 from kolmogorov_training import (
     DEFAULT_CHUNK,
     KBATCHABLE,
@@ -134,7 +134,7 @@ def train_group(shape, lanes, args):
                 steps = duration_steps(point["duration"], ctrl.window, ctrl.seg)
                 cut = lane.cut(steps)
                 m = lane_metrics(cut.D[:, 0], cut.a[:-1, 0], v["threshold"], flow.dt, U[: steps + 1, i])
-                m["dead"] = int(run.dead[i])
+                m["dead"] = int(cut.dead[0])
                 cuts.append((i, steps, point, m))
 
         for steps in sorted({c[1] for c in cuts}):
@@ -226,6 +226,13 @@ def main(argv=None):
         print(f"  [{desc}]  {len(lanes)} lane(s), to {max(p['duration'] for ps in lanes.values() for p in ps):g} T_L")
     if args.dry_run:
         return
+
+    # before anything is claimed or trained: a seed past the end of a later
+    # group's start set would otherwise surface hours in
+    for shape, lanes in groups.items():
+        values = dict(zip(KSHAPING, shape))
+        saved = len(load_starts(values["re"], start_set=values["start_set"])["omega_hat"])
+        check_seeds([dict(zip(KBATCHABLE, lane))["seed"] for lane in lanes], saved, values["start_set"])
 
     out = claim_sweep_dir()
     print(f"writing {out}")
