@@ -5,7 +5,7 @@ straight through the integrator, so the training window is limited by how far
 the gradient survives the attractor's exponential stretching.
 
 That limit is why control is receding-horizon (train_receding_horizon): a short
-window slides along the projected horizon, `stride` steps at a time. Each
+window slides along the run's duration, `stride` steps at a time. Each
 position trains its own law from where the previous law left the system, that
 law is applied for `stride` steps, and the sequence of laws is the controller.
 The gradient only ever has to survive one window.
@@ -612,23 +612,23 @@ class RecedingRun(NamedTuple):
         )
 
 
-def horizon_steps(horizon, window, seg):
-    """A horizon in steps, counted in windows: `horizon/window` windows of `seg`.
+def duration_steps(duration, window, seg):
+    """A duration in steps, counted in windows: `duration/window` windows of `seg`.
 
     Not round(horizon / (LYAPUNOV_EXP·DT)). A window is 220.85 steps rounded
     to 221, so in raw steps 10 Lyapunov times would be just short of 10 windows.
-    Counted this way a horizon that is a multiple of the window is exactly that
-    many windows, at the cost of the horizon running up to half a step long per
+    Counted this way a duration that is a multiple of the window is exactly that
+    many windows, at the cost of the duration running up to half a step long per
     window.
     """
-    return round(horizon / window * seg)
+    return round(duration / window * seg)
 
 
 def train_receding_horizon(
     state0=(0, 1, 1.05),
     batch=1,
     window=1.0,
-    total_horizon=10.0,
+    duration=10.0,
     stride=1,
     iters=DEFAULT_ITERS,
     learning_rate=0.05,
@@ -642,7 +642,7 @@ def train_receding_horizon(
     record_params=False,
     verbose=False,
 ):
-    """Receding-horizon control: a window sliding along `total_horizon`, a law per position.
+    """Receding-horizon control: a window sliding along `duration`, a law per position.
 
     Window k starts `k * stride` steps in and trains its own (w, b) over a full
     `window` Lyapunov times -- task and effort both, pathwise -- from the state
@@ -651,10 +651,10 @@ def train_receding_horizon(
     `stride` steps, as it finished rather than as it stood at the last gradient,
     which is one Adam step behind, and the window moves on.
 
-    A window near the end looks past `total_horizon` rather than shrinking, so
-    every scored step is controlled the same way and a run to a shorter horizon
-    is exactly the start of a run to a longer one. The last law is applied for
-    whatever is left when `stride` doesn't divide the horizon.
+    A window near the end looks past `duration` rather than shrinking, so
+    every scored step is controlled the same way and a run of a shorter duration
+    is exactly the start of a run of a longer one. The last law is applied for
+    whatever is left when `stride` doesn't divide the duration.
 
     `stride` is in steps and may not exceed a window, which would apply a law
     past what it was trained on. Adam carries over between windows that overlap
@@ -669,15 +669,15 @@ def train_receding_horizon(
     """
     unit = LYAPUNOV_EXP * DT
     windows_lt = np.broadcast_to(np.asarray(window, dtype=float), (batch,))
-    # in steps rather than Lyapunov times, so a horizon that is a multiple of the
+    # in steps rather than Lyapunov times, so a duration that is a multiple of the
     # window is that many windows of steps instead of drifting by a rounding error
     seg = np.array([round(h / unit) for h in windows_lt])
     totals = np.array(
-        [horizon_steps(total_horizon, h, s) for h, s in zip(windows_lt, seg)]
+        [duration_steps(duration, h, s) for h, s in zip(windows_lt, seg)]
     )
 
     if (seg < 1).any() or (totals < 1).any():
-        raise ValueError("the window and the total horizon must each be a step or more")
+        raise ValueError("the window and the duration must each be a step or more")
 
     if stride < 1 or (stride > seg).any():
         raise ValueError(f"the stride must be 1 to {seg.min()} steps, got {stride}")
@@ -689,7 +689,7 @@ def train_receding_horizon(
     reset = stride >= seg
 
     current = np.broadcast_to(np.asarray(state0, dtype=float), (batch, 3)).copy()
-    # nan past a lane's own horizon, which a different window can leave short
+    # nan past a lane's own duration, which a different window can leave short
     traj = np.full((total + 1, batch, 3), np.nan)
     u = np.full((total + 1, batch), np.nan)
     traj[0] = current
@@ -784,7 +784,7 @@ def train_receding_horizon(
 
 
 def train_receding_prefixes(
-    horizons,
+    durations,
     state0=(0, 1, 1.05),
     batch=1,
     window=1.0,
@@ -801,24 +801,24 @@ def train_receding_prefixes(
     record_params=False,
     verbose=False,
 ):
-    """Receding-horizon runs to several total horizons, trained as one.
+    """Receding-horizon runs of several durations, trained as one.
 
-    No window depends on where the horizon ends, so a run to a shorter horizon
-    is the start of a run to a longer one -- same start, same first law, same
-    arithmetic. Each lane is trained once, to the longest of `horizons`, and
-    every other horizon is read off it.
+    No window depends on where the run ends, so a run of a shorter duration
+    is the start of a run of a longer one -- same start, same first law, same
+    arithmetic. Each lane is trained once, to the longest of `durations`, and
+    every other duration is read off it.
 
-    Returns a list per lane of one single-lane RecedingRun per horizon, in the
-    order `horizons` gives them, each equal to what train_receding_horizon run
-    to that horizon alone would have given.
+    Returns a list per lane of one single-lane RecedingRun per duration, in the
+    order `durations` gives them, each equal to what train_receding_horizon run
+    for that duration alone would have given.
     """
-    horizons = [float(h) for h in horizons]
+    durations = [float(d) for d in durations]
 
     run = train_receding_horizon(
         state0=state0,
         batch=batch,
         window=window,
-        total_horizon=max(horizons),
+        duration=max(durations),
         stride=stride,
         iters=iters,
         learning_rate=learning_rate,
@@ -837,7 +837,7 @@ def train_receding_prefixes(
     lanes = [run.lane(i) for i in range(batch)]
 
     return [
-        [_cut(lane, horizon_steps(h, windows_lt[i], lane.seg), iters) for h in horizons]
+        [_cut(lane, duration_steps(d, windows_lt[i], lane.seg), iters) for d in durations]
         for i, lane in enumerate(lanes)
     ]
 
@@ -889,8 +889,8 @@ def _log_window(k, n, starts, history, w, b, live):
 
 def train_policy(
     state0=(0, 1, 1.05),
-    horizon=1.0,
-    total_horizon=10.0,
+    lookahead=1.0,
+    duration=10.0,
     stride=1,
     iters=DEFAULT_ITERS,
     lr=0.1,
@@ -907,8 +907,8 @@ def train_policy(
     return train_receding_horizon(
         state0=state0,
         batch=1,
-        window=horizon,
-        total_horizon=total_horizon,
+        window=lookahead,
+        duration=duration,
         stride=stride,
         iters=iters,
         learning_rate=lr,

@@ -196,8 +196,8 @@ if __name__ == "__main__":
         run = train_policy(
             state0=state0,
             lr=args.learning_rate,
-            horizon=args.lookahead,
-            total_horizon=args.duration,
+            lookahead=args.lookahead,
+            duration=args.duration,
             stride=args.stride,
             iters=args.iters,
             penalize_effort=penalize_effort,

@@ -32,7 +32,7 @@ from training import (
     BatchedAdam,
     WindowTrainer,
     effort_moments,
-    horizon_steps,
+    duration_steps,
     init_policy_params,
     linear_policy,
     train_policy_batched,
@@ -474,7 +474,7 @@ def test_one_window_is_a_plain_run():
     run = train_receding_horizon(
         state0=start,
         window=1.0,
-        total_horizon=1.0,
+        duration=1.0,
         stride=ONE_LT,
         init=(w0, b0),
         **RECEDING,
@@ -504,7 +504,7 @@ def test_windows_hand_off_state_and_law():
     run = train_receding_horizon(
         state0=start,
         window=1.0,
-        total_horizon=2.0,
+        duration=2.0,
         stride=ONE_LT,
         init=(w0, b0),
         **RECEDING,
@@ -534,14 +534,14 @@ def test_windows_hand_off_state_and_law():
 
 
 def test_a_remainder_trains_in_full_and_is_applied_short():
-    """A stride the horizon doesn't divide leaves a last law applied for what's left."""
+    """A stride the duration doesn't divide leaves a last law applied for what's left."""
     start = (0.0, 1.0, 1.05)
     w0, b0 = (p.detach() for p in init_policy_params(1))
     seg = ONE_LT
     run = train_receding_horizon(
         state0=start,
         window=1.0,
-        total_horizon=2.5,
+        duration=2.5,
         stride=seg,
         init=(w0, b0),
         **{**RECEDING, "iters": 2},
@@ -574,7 +574,7 @@ def test_a_remainder_trains_in_full_and_is_applied_short():
 def test_finished_lanes_stay_frozen():
     """Lanes with different windows batched together must each equal their solo run.
 
-    A horizon is counted in windows, so these two count 1 Lyapunov time as 221
+    A duration is counted in windows, so these two count 1 Lyapunov time as 221
     and 220 steps, and the shorter lane runs out of windows first. It sits out
     the rest at a learning rate of zero, so its law, its trajectory and its
     records all have to come back as if it had trained alone. Its stride is a
@@ -583,7 +583,7 @@ def test_finished_lanes_stay_frozen():
     """
     windows = [0.33, 0.1]
     w0, b0 = (p.detach() for p in init_policy_params(2))
-    common = dict(total_horizon=1.0, stride=22, **{**RECEDING, "iters": 3})
+    common = dict(duration=1.0, stride=22, **{**RECEDING, "iters": 3})
 
     run = train_receding_horizon(batch=2, window=windows, init=(w0, b0), **common)
 
@@ -642,14 +642,14 @@ def _same_run(read, alone):
         assert np.array_equal(mine, theirs), field
 
 
-def _alone(horizon, init, window=1.0, stride=ONE_LT):
+def _alone(duration, init, window=1.0, stride=ONE_LT):
     return train_receding_horizon(
-        window=window, total_horizon=horizon, stride=stride, init=init, **RECEDING
+        window=window, duration=duration, stride=stride, init=init, **RECEDING
     ).lane(0)
 
 
 def test_prefix_equals_a_shorter_run():
-    """A horizon at a window boundary is read off the longer run exactly."""
+    """A duration at a window boundary is read off the longer run exactly."""
     init = tuple(p.detach() for p in init_policy_params(1))
     runs = train_receding_prefixes(
         [3.0, 2.0, 1.0], stride=ONE_LT, init=init, **RECEDING
@@ -665,8 +665,8 @@ def test_prefix_equals_a_shorter_run():
     assert runs[1].windows == 2 and len(runs[1].traj) == 2 * seg + 1
 
 
-def test_horizon_inside_a_window_equals_a_shorter_run():
-    """A horizon part-way through a window is a plain cut: no window changes."""
+def test_duration_inside_a_window_equals_a_shorter_run():
+    """A duration part-way through a window is a plain cut: no window changes."""
     init = tuple(p.detach() for p in init_policy_params(1))
     runs = train_receding_prefixes([3.0, 2.5], stride=ONE_LT, init=init, **RECEDING)[0]
 
@@ -675,7 +675,7 @@ def test_horizon_inside_a_window_equals_a_shorter_run():
 
 
 def test_prefix_shorter_than_a_window():
-    """A horizon inside the first window is that much of the first law."""
+    """A duration inside the first window is that much of the first law."""
     init = tuple(p.detach() for p in init_policy_params(1))
     runs = train_receding_prefixes([2.0, 0.5], stride=ONE_LT, init=init, **RECEDING)[0]
 
@@ -690,7 +690,7 @@ def test_prefix_shorter_than_a_window():
 
 # a window of 11 steps sliding one step at a time: long enough to overlap, short
 # enough that a slide over a few of them stays quick on the cpu
-SLIDE = dict(window=0.05, stride=1, total_horizon=0.1, **{**RECEDING, "iters": 3})
+SLIDE = dict(window=0.05, stride=1, duration=0.1, **{**RECEDING, "iters": 3})
 SLIDE_SEG = round(0.05 / (LYAPUNOV_EXP * DT))
 
 
@@ -699,7 +699,7 @@ def test_slide_is_a_law_per_step():
     start = (0.0, 1.0, 1.05)
     w0, b0 = (p.detach() for p in init_policy_params(1))
     run = train_receding_horizon(state0=start, init=(w0, b0), **SLIDE).lane(0)
-    total = horizon_steps(0.1, 0.05, SLIDE_SEG)
+    total = duration_steps(0.1, 0.05, SLIDE_SEG)
 
     assert run.windows == total == 22
     assert run.w.shape == (total, 3)
@@ -783,14 +783,14 @@ def test_trainer_records_are_the_callers_to_keep():
 
 
 def test_slide_prefixes_equal_shorter_runs():
-    """At stride 1 every shorter horizon reads off the long run to the last bit."""
+    """At stride 1 every shorter duration reads off the long run to the last bit."""
     init = tuple(p.detach() for p in init_policy_params(1))
-    common = {k: v for k, v in SLIDE.items() if k != "total_horizon"}
+    common = {k: v for k, v in SLIDE.items() if k != "duration"}
     runs = train_receding_prefixes([0.1, 0.075, 0.02], init=init, **common)[0]
 
-    for run, horizon in zip(runs, (0.1, 0.075, 0.02)):
+    for run, duration in zip(runs, (0.1, 0.075, 0.02)):
         alone = train_receding_horizon(
-            total_horizon=horizon, init=init, **common
+            duration=duration, init=init, **common
         ).lane(0)
 
         _same_run(run, alone)
@@ -801,7 +801,7 @@ def test_stride_cannot_outrun_the_window():
     for stride in (0, ONE_LT + 1):
         try:
             train_receding_horizon(
-                window=1.0, total_horizon=1.0, stride=stride, **RECEDING
+                window=1.0, duration=1.0, stride=stride, **RECEDING
             )
         except ValueError:
             continue
@@ -827,7 +827,7 @@ def test_graph_reuse_across_windows_matches_eager():
         batch=2,
         state0=[[0.0, 1.0, 1.05], [1.0, -1.0, 20.0]],
         window=[0.33, 0.1],
-        total_horizon=0.5,
+        duration=0.5,
         stride=22,
         iters=3,
         learning_rate=[0.05, 0.02],
@@ -843,7 +843,7 @@ def test_graph_reuse_across_windows_matches_eager():
     assert graphed.windows.tolist() == [6, 5]
     assert np.abs(graphed.w - eager.w).max() < 1e-10, np.abs(graphed.w - eager.w).max()
     assert np.abs(graphed.b - eager.b).max() < 1e-10
-    # nan past the short lane's own horizon, in both
+    # nan past the short lane's own duration, in both
     assert np.nanmax(np.abs(graphed.traj - eager.traj)) < 1e-10
     assert np.array_equal(np.isnan(graphed.traj), np.isnan(eager.traj))
 

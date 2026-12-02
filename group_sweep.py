@@ -122,7 +122,7 @@ def attach_baseline(rows):
     """Give each row the success an uncontrolled run from its start would have had.
 
     Counted over exactly the steps the controlled run was scored on:
-    training.horizon_steps tiles the horizon in whole windows, so the same
+    training.duration_steps tiles the duration in whole windows, so the same
     duration is a slightly different number of steps for each lookahead.
     One rollout per start and integrator covers every duration, read off as
     prefixes of it.
@@ -131,13 +131,13 @@ def attach_baseline(rows):
     import numpy as np
 
     from lorenz import DT, LYAPUNOV_EXP, euler_step, rk4_step, rollout_numpy_batched
-    from training import horizon_steps
+    from training import duration_steps
 
     unit = LYAPUNOV_EXP * DT
 
     for row in rows:
         la, T = row["lookahead"], row["duration"]
-        row["_steps"] = horizon_steps(T, la, round(la / unit))
+        row["_steps"] = duration_steps(T, la, round(la / unit))
 
     by_integrator = defaultdict(list)
 
