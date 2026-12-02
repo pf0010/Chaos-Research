@@ -31,6 +31,7 @@ from params import (
     BY_NAME,
     DEFAULT_EFFORT_WEIGHT,
     DEFAULT_ITERS,
+    RENAMED,
     RESULT_COLUMNS,
     SWEEPABLE,
     decimal_tag,
@@ -390,8 +391,8 @@ def plot_loss_curve(
     history,
     state0=[0, 1, 1.05],
     lr=0.05,
-    train_horizon=1.0,
-    plot_horizon=100,
+    lookahead=1.0,
+    duration=100,
     stride=1,
     iters=DEFAULT_ITERS,
     penalize_effort=True,
@@ -426,8 +427,8 @@ def plot_loss_curve(
         "loss_v_iteration",
         state0=state0,
         lr=lr,
-        train_horizon=train_horizon,
-        plot_horizon=plot_horizon,
+        lookahead=lookahead,
+        duration=duration,
         stride=stride,
         iters=iters,
         penalize_effort=penalize_effort,
@@ -444,8 +445,8 @@ def plot_grad_norm_curve(
     grad_norm,
     state0=[0, 1, 1.05],
     lr=0.05,
-    train_horizon=1.0,
-    plot_horizon=100,
+    lookahead=1.0,
+    duration=100,
     stride=1,
     iters=DEFAULT_ITERS,
     penalize_effort=True,
@@ -485,8 +486,8 @@ def plot_grad_norm_curve(
         "grad_norm_v_iteration",
         state0=state0,
         lr=lr,
-        train_horizon=train_horizon,
-        plot_horizon=plot_horizon,
+        lookahead=lookahead,
+        duration=duration,
         stride=stride,
         iters=iters,
         penalize_effort=penalize_effort,
@@ -503,8 +504,8 @@ def plot_state_gradient_through_window(
     param_history,
     state0=[0, 1, 1.05],
     lr=0.05,
-    train_horizon=1.0,
-    plot_horizon=100,
+    lookahead=1.0,
+    duration=100,
     stride=1,
     iters=DEFAULT_ITERS,
     penalize_effort=True,
@@ -536,7 +537,7 @@ def plot_state_gradient_through_window(
 
     w = torch.as_tensor(seen[rows, :3])
     b = torch.as_tensor(seen[rows, 3])
-    steps = round(train_horizon / (LYAPUNOV_EXP * DT))
+    steps = round(lookahead / (LYAPUNOV_EXP * DT))
 
     # the same objective training differentiated: every window's penalty is
     # pathwise over that window, so it reaches the states like the task does
@@ -624,8 +625,8 @@ def plot_state_gradient_through_window(
         "state_gradient_v_time",
         state0=state0,
         lr=lr,
-        train_horizon=train_horizon,
-        plot_horizon=plot_horizon,
+        lookahead=lookahead,
+        duration=duration,
         stride=stride,
         iters=iters,
         penalize_effort=penalize_effort,
@@ -750,8 +751,8 @@ def plot_gradient_along_trajectory(
     run,
     state0=[0, 1, 1.05],
     lr=0.05,
-    train_horizon=1.0,
-    plot_horizon=100,
+    lookahead=1.0,
+    duration=100,
     stride=1,
     iters=DEFAULT_ITERS,
     penalize_effort=True,
@@ -894,8 +895,8 @@ def plot_gradient_along_trajectory(
         "gradient_along_trajectory",
         state0=state0,
         lr=lr,
-        train_horizon=train_horizon,
-        plot_horizon=plot_horizon,
+        lookahead=lookahead,
+        duration=duration,
         stride=stride,
         iters=iters,
         penalize_effort=penalize_effort,
@@ -917,8 +918,8 @@ def finish_training_curve(
     subdir,
     state0,
     lr,
-    train_horizon,
-    plot_horizon,
+    lookahead,
+    duration,
     iters,
     penalize_effort,
     effort_weight,
@@ -939,8 +940,8 @@ def finish_training_curve(
         initial_condition=tuple(state0),
         seed=seed,
         learning_rate=lr,
-        train_horizon=train_horizon,
-        plot_horizon=plot_horizon,
+        lookahead=lookahead,
+        duration=duration,
         stride=stride,
         iters=iters,
         effort_weight=effort_weight,
@@ -965,9 +966,9 @@ def finish_training_curve(
 
 
 # a sweep figure's axes are fixed: y is what it measured, and x is the training
-# window if the sweep varied it, otherwise the plot horizon. When both vary the
-# window keeps x and the horizon organizes panels like any other parameter
-X_KEYS = ("train_horizon", "plot_horizon")
+# window (the lookahead) if the sweep varied it, otherwise the duration. When both
+# vary the lookahead keeps x and the duration organizes panels like any other parameter
+X_KEYS = ("lookahead", "duration")
 # ...and these are ensemble axes rather than hyperparameters. Runs that differ
 # only in where they started -- a start given outright or one drawn from a
 # seed -- are averaged into one line, not split apart. A seeded run records
@@ -997,7 +998,7 @@ def sweep_axis_order(path):
 
     try:
         with open(manifest) as f:
-            return list(json.load(f).get("axes", {}))
+            return [RENAMED.get(name, name) for name in json.load(f).get("axes", {})]
     except (OSError, ValueError):
         return []
 
@@ -1005,7 +1006,12 @@ def sweep_axis_order(path):
 def read_sweep_csv(path, column="success"):
     """Rows with a `column` value, plus which registry parameters actually vary."""
     with open(path, newline="") as f:
-        rows = [row for row in csv.DictReader(f) if row.get(column)]
+        # a sweep from before a rename spells the column the old way
+        rows = [
+            {RENAMED.get(name, name): text for name, text in row.items()}
+            for row in csv.DictReader(f)
+            if row.get(column)
+        ]
 
     if not rows:
         raise SystemExit(f"no {column} values in {path}")
@@ -1281,15 +1287,15 @@ def plot_occupancy_histogram(path, save=False):
     than all of them overlaid: settings that work all pile into the top bin,
     and overlaid there the outline drawn last hides the others.
 
-    The plot horizon is the exception: occupancy over 5 Lyapunov times and
+    The duration is the exception: occupancy over 5 Lyapunov times and
     over 20 are different measurements, so each horizon gets its own figure,
     an occupancy_histogram/ directory when there is more than one.
     """
     rows, columns, varying = read_sweep_csv(path)
     overlaid = [
-        name for name in varying if name not in ENSEMBLE_KEYS and name != "plot_horizon"
+        name for name in varying if name not in ENSEMBLE_KEYS and name != "duration"
     ]
-    page_keys = ["plot_horizon"] if "plot_horizon" in varying else []
+    page_keys = ["duration"] if "duration" in varying else []
 
     pages = {}
     for row in rows:
@@ -1311,7 +1317,7 @@ def plot_occupancy_histogram(path, save=False):
     for page, lines in pages.items():
         values = dict(zip(page_keys, page))
         page_rows = [row for group in lines.values() for row in group]
-        horizon = float(_parsed("plot_horizon", page_rows[0]))
+        horizon = float(_parsed("duration", page_rows[0]))
         integrator = rk4_step if _parsed("rk4", page_rows[0]) else euler_step
 
         # every start the page used, once, however many settings shared it
@@ -1412,7 +1418,7 @@ def plot_sweep_metric(
 
     The axes never move: y is the measured column and x is the training window,
     so two sweeps can be laid side by side and read the same way. A sweep that
-    held the window fixed puts the plot horizon on x instead. Everything
+    held the window fixed puts the duration on x instead. Everything
     else the grid varied organizes the figure instead -- one panel per
     combination of them, sharing x and y limits so a panel is readable alone
     and still comparable to its neighbours. A grid too big for one page splits
@@ -1712,8 +1718,8 @@ def plot_run_summary(
     params,
     state0=[0, 1, 1.05],
     lr=0.05,
-    train_horizon=1.0,
-    plot_horizon=25,
+    lookahead=1.0,
+    duration=25,
     stride=1,
     iters=DEFAULT_ITERS,
     penalize_effort=True,
@@ -1729,7 +1735,7 @@ def plot_run_summary(
     # a caller that batched the rollout already holds the trajectory, and
     # re-integrating it one lambda at a time would undo the point of batching
     if traj is None:
-        steps = round(plot_horizon / (LYAPUNOV_EXP * DT))
+        steps = round(duration / (LYAPUNOV_EXP * DT))
         traj, u = rollout_closed_loop(
             params, state0=state0, steps=steps, integrator=integrator
         )
@@ -1742,8 +1748,8 @@ def plot_run_summary(
         initial_condition=tuple(state0),
         seed=seed,
         learning_rate=lr,
-        train_horizon=train_horizon,
-        plot_horizon=plot_horizon,
+        lookahead=lookahead,
+        duration=duration,
         stride=stride,
         iters=iters,
         effort_weight=effort_weight,

@@ -1,6 +1,6 @@
 """Receding-horizon control of the Lorenz system, and plots of the result.
 
-    python run_control.py -th 1 -ph 10         # a 1 LT window over 10 LT, random start
+    python run_control.py -la 1 -T 10          # a 1 LT lookahead over 10 LT, random start
     python run_control.py -st 221 -i 600       # or 221 steps at a time: back to back
     python run_control.py -ic 0 1 1.05         # from a given start instead
     python run_control.py -seed 3              # or from a reproducible random one
@@ -10,8 +10,8 @@
     python run_control.py -gt                  # the gradient along the trajectory
     python run_control.py -lgh 8               # loss-gradient vs. horizon
 
-A window of -th Lyapunov times slides along the projected horizon -ph, -st
-steps at a time (default 1). At each position it trains its own feedback law
+A lookahead window of -la Lyapunov times slides along a run of -T Lyapunov
+times, -st steps at a time (default 1). At each position it trains its own feedback law
 for -i iterations, from where the previous laws left the system and starting
 from the last law, and that law is applied for -st steps. The trajectory
 stitched from those steps is what is scored and drawn.
@@ -66,8 +66,20 @@ if __name__ == "__main__":
         help="seed for the random start (default: drawn, and printed)",
     )
     parser.add_argument("-lr", "--learning_rate", type=float, default=0.05)
-    parser.add_argument("-th", "--train_horizon", type=float, default=1)
-    parser.add_argument("-ph", "--plot_horizon", type=float, default=100)
+    parser.add_argument(
+        "-la",
+        "--lookahead",
+        type=float,
+        default=1,
+        help="the receding-horizon window each law is trained over (Lyapunov times)",
+    )
+    parser.add_argument(
+        "-T",
+        "--duration",
+        type=float,
+        default=100,
+        help="how long the controlled run lasts (Lyapunov times)",
+    )
     parser.add_argument(
         "-st",
         "--stride",
@@ -184,8 +196,8 @@ if __name__ == "__main__":
         run = train_policy(
             state0=state0,
             lr=args.learning_rate,
-            horizon=args.train_horizon,
-            total_horizon=args.plot_horizon,
+            horizon=args.lookahead,
+            total_horizon=args.duration,
             stride=args.stride,
             iters=args.iters,
             penalize_effort=penalize_effort,
@@ -201,8 +213,8 @@ if __name__ == "__main__":
             state0=state0,
             seed=seed,
             lr=args.learning_rate,
-            train_horizon=args.train_horizon,
-            plot_horizon=args.plot_horizon,
+            lookahead=args.lookahead,
+            duration=args.duration,
             stride=args.stride,
             iters=args.iters,
             penalize_effort=penalize_effort,

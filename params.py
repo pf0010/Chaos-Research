@@ -8,7 +8,7 @@ parameter is a single edit rather than four consistent ones.
 
 Filenames built from it look like
 
-    lam0p100_th1p000_reg-on_int-rk4.png
+    T100p0_la1p000_lam0p100_reg-on_int-rk4.png
 
 Fixed decimal places so a directory sorts in numeric order, `p` instead of `.`
 so the name survives \\includegraphics, and an explicit token for every value so
@@ -144,10 +144,10 @@ PARAMS = (
         batchable=True,
     ),
     Param(
-        "train_horizon",
-        "th",
-        "-th",
-        "RHC window (Lyapunov times)",
+        "lookahead",
+        "la",
+        "-la",
+        "lookahead window (Lyapunov times)",
         1.0,
         float,
         _decimal(3),
@@ -158,10 +158,10 @@ PARAMS = (
         batchable=True,
     ),
     Param(
-        "plot_horizon",
-        "ph",
-        "-ph",
-        "projected horizon (Lyapunov times)",
+        "duration",
+        "T",
+        "-T",
+        "run duration (Lyapunov times)",
         100.0,
         float,
         _decimal(1),
@@ -233,11 +233,20 @@ SHAPING = [
 # what a sweep measured, written after the parameters in every csv row: the
 # fraction of time x > 0, and the time average of |u| that bought it
 RESULT_COLUMNS = ("success", "mean_abs_u")
+# names a parameter used to go by. Sweeps from before a rename carry the old
+# name in their csv header and manifest, so readers map it through here
+RENAMED = {
+    "train_horizon": "lookahead",
+    "th": "lookahead",
+    "plot_horizon": "duration",
+    "ph": "duration",
+}
 
 
 def resolve(name):
     """Accept either the canonical name or the short key."""
     name = name.strip()
+    name = RENAMED.get(name, name)
 
     if name in BY_NAME:
         return BY_NAME[name]
@@ -271,7 +280,7 @@ def token(name, value):
 
 
 def stem(values, keys):
-    """'lam0p100_th1p000' — the filename body for one run.
+    """'la1p000_lam0p100' — the filename body for one run.
 
     `keys` is what varies across the batch this run belongs to; anything held
     constant stays out of the name and goes in the sweep manifest instead.

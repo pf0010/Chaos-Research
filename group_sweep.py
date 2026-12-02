@@ -2,39 +2,39 @@
 
     python group_sweep.py                                   # the latest sweep
     python group_sweep.py plots/sweep_002/success.csv
-    python group_sweep.py -by effort_weight train_horizon   # the default grouping
-    python group_sweep.py -by plot_horizon -o by_ph.csv
+    python group_sweep.py -by effort_weight lookahead       # the default grouping
+    python group_sweep.py -by duration -o by_T.csv
     python group_sweep.py -target 0.8                       # what counts as reliable
     python group_sweep.py -pair none                        # skip the paired csv
 
 Writes two csvs beside the input (or wherever -o and -po say):
 
 success_grouped.csv, one row per combination of the grouping parameters, over
-every row that shares it -- every plot horizon and every start:
+every row that shares it -- every duration and every start:
 
     success_mean/std/min/median  the spread of the success fraction
     success_frac_ge_<target>     how often a run reaches the target
     success_ci95                 half-width of a 95% t-interval on the mean
                                  success across starts; empty with only one,
-                                 since the rows then differ only in horizon and
+                                 since the rows then differ only in duration and
                                  prefixes of one run are not independent draws
     mean_abs_u_mean/std          the effort that bought it
     baseline_mean                success with u = 0 from the same starts, to
-                                 the same horizons: a lone start's attractor
+                                 the same durations: a lone start's attractor
                                  can sit well off 0.5 on its own
     gain_mean                    success - baseline, run by run
     success_per_u, gain_per_u    the means above per unit of mean |u|
     on_pareto                    1 if no other group has both more success and
                                  less effort
-    success_ph_slope             least-squares success per Lyapunov time of
-                                 plot horizon: below zero, the control is
+    success_T_slope              least-squares success per Lyapunov time of
+                                 duration: below zero, the control is
                                  losing its grip as the run goes on
-    success_at_max_ph            mean success at the longest plot horizon
+    success_at_max_T             mean success at the longest duration
 
 success_paired.csv, one row per value of the pair parameter (default
-train_horizon) against its lowest value, matched run for run on everything else
--- the same start, plot horizon and remaining grouping values -- so the start
-and the horizon cancel out of the difference:
+lookahead) against its lowest value, matched run for run on everything else
+-- the same start, duration and remaining grouping values -- so the start
+and the duration cancel out of the difference:
 
     success_diff_mean, mean_abs_u_diff_mean
     success_diff_frac_pos        how often the higher value did better
@@ -50,6 +50,8 @@ import glob
 import os
 import statistics
 from collections import defaultdict
+
+from params import RENAMED
 
 SWEEP_ROOT = "plots"
 # what a sweep can have measured, in params.RESULT_COLUMNS order; a csv from
@@ -106,7 +108,7 @@ def slope(xs, ys):
 
 
 def per_start_means(rows, column):
-    # a start's runs at different horizons are prefixes of one trajectory, so
+    # a start's runs at different durations are prefixes of one trajectory, so
     # the start, not the row, is the independent draw an interval is taken over
     starts = defaultdict(list)
 
@@ -120,9 +122,9 @@ def attach_baseline(rows):
     """Give each row the success an uncontrolled run from its start would have had.
 
     Counted over exactly the steps the controlled run was scored on:
-    training.horizon_steps tiles the horizon in whole windows, so the same plot
-    horizon is a slightly different number of steps for each training window.
-    One rollout per start and integrator covers every horizon, read off as
+    training.horizon_steps tiles the horizon in whole windows, so the same
+    duration is a slightly different number of steps for each lookahead.
+    One rollout per start and integrator covers every duration, read off as
     prefixes of it.
     """
     # imported here so a csv without the columns doesn't pay for torch
@@ -134,8 +136,8 @@ def attach_baseline(rows):
     unit = LYAPUNOV_EXP * DT
 
     for row in rows:
-        th, ph = row["train_horizon"], row["plot_horizon"]
-        row["_steps"] = horizon_steps(ph, th, round(th / unit))
+        la, T = row["lookahead"], row["duration"]
+        row["_steps"] = horizon_steps(T, la, round(la / unit))
 
     by_integrator = defaultdict(list)
 
@@ -174,7 +176,7 @@ def read(path):
             if not raw.get("success"):
                 continue
 
-            row = {name: value(raw[name]) for name in header}
+            row = {RENAMED.get(name, name): value(raw[name]) for name in header}
 
             for name in RESULT_COLUMNS:
                 if name in row:
@@ -182,7 +184,7 @@ def read(path):
 
             rows.append(row)
 
-    return header, rows
+    return [RENAMED.get(name, name) for name in header], rows
 
 
 def fmt(x):
@@ -237,13 +239,13 @@ def summarise(rows, by, target, has_u, has_baseline):
             if has_u:
                 s["gain_per_u"] = s["gain_mean"] / s["mean_abs_u_mean"]
 
-        if "plot_horizon" in group[0] and "plot_horizon" not in by:
-            longest = max(row["plot_horizon"] for row in group)
-            s["success_ph_slope"] = slope(
-                [row["plot_horizon"] for row in group], success
+        if "duration" in group[0] and "duration" not in by:
+            longest = max(row["duration"] for row in group)
+            s["success_T_slope"] = slope(
+                [row["duration"] for row in group], success
             )
-            s["success_at_max_ph"] = mean(
-                [row["success"] for row in group if row["plot_horizon"] == longest]
+            s["success_at_max_T"] = mean(
+                [row["success"] for row in group if row["duration"] == longest]
             )
 
         s["n_starts"] = len({row.get("initial_condition") for row in group})
@@ -316,8 +318,8 @@ def main():
     parser.add_argument(
         "-by",
         nargs="+",
-        default=["effort_weight", "train_horizon"],
-        help="the parameters to group by (default: effort_weight train_horizon)",
+        default=["effort_weight", "lookahead"],
+        help="the parameters to group by (default: effort_weight lookahead)",
     )
     parser.add_argument(
         "-target",
@@ -327,8 +329,8 @@ def main():
     )
     parser.add_argument(
         "-pair",
-        default="train_horizon",
-        help="the parameter to difference run for run, or none (default: train_horizon)",
+        default="lookahead",
+        help="the parameter to difference run for run, or none (default: lookahead)",
     )
     parser.add_argument(
         "-o", "--out", help="where to write (default: success_grouped.csv beside the input)"
@@ -341,6 +343,8 @@ def main():
     args = parser.parse_args()
 
     path = args.csv or latest_sweep_csv()
+    args.by = [RENAMED.get(name, name) for name in args.by]
+    args.pair = RENAMED.get(args.pair, args.pair)
     header, rows = read(path)
     params = [name for name in header if name not in RESULT_COLUMNS]
     missing = [name for name in args.by if name not in params]
@@ -349,7 +353,7 @@ def main():
         raise SystemExit(f"{path} has no column {', '.join(missing)}")
 
     has_u = "mean_abs_u" in header and all(row["mean_abs_u"] is not None for row in rows)
-    has_baseline = {"initial_condition", "train_horizon", "plot_horizon"} <= set(params)
+    has_baseline = {"initial_condition", "lookahead", "duration"} <= set(params)
 
     if has_baseline:
         attach_baseline(rows)
@@ -369,7 +373,7 @@ def main():
         *(["success_per_u"] if has_u else []),
         *(["gain_per_u"] if has_u and has_baseline else []),
         *(["on_pareto"] if has_u else []),
-        *(["success_ph_slope", "success_at_max_ph"] if "success_ph_slope" in grouped[0] else []),
+        *(["success_T_slope", "success_at_max_T"] if "success_T_slope" in grouped[0] else []),
         "n_starts",
         "count",
     ]

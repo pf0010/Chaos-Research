@@ -1,13 +1,13 @@
 """Sweep receding-horizon control over a grid of any run parameters.
 
 Every grid point is a receding-horizon run (training.train_receding_horizon):
-a training window slides along the projected horizon, each position trains its
+a lookahead window slides along the run's duration, each position trains its
 own law from where the last one left the system, and the stitched trajectory is
 what is scored and drawn.
 
-A run to a shorter plot horizon is the start of a run to a longer one, so the
-plot horizon costs neither a group nor a lane: each lane is trained once, to the
-longest horizon swept, and every other horizon is read off it. `-sw ph=1:10:1`
+A run of a shorter duration is the start of a run of a longer one, so the
+duration costs neither a group nor a lane: each lane is trained once, to the
+longest duration swept, and every other duration is read off it. `-sw T=1:10:1`
 costs a run to 10, not 1+2+...+10.
 
 The grid is trained in batches, not one point at a time: λ and the learning
@@ -21,10 +21,10 @@ same number either way. See kernels.py.
 
     python sweep.py                             # the default lambda x window grid
     python sweep.py -sw lr=0.01:0.1:0.01        # sweep the learning rate instead
-    python sweep.py -sw lam=0.05:0.15:0.01 -sw th=1:2:0.25 -sw rk4=0,1
-    python sweep.py -sw ph=1:10:1 -sw th=1      # success vs. horizon, one run long
+    python sweep.py -sw lam=0.05:0.15:0.01 -sw la=1:2:0.25 -sw rk4=0,1
+    python sweep.py -sw T=1:10:1 -sw la=1       # success vs. duration, one run long
     python sweep.py -sw seed=0:31:1             # an ensemble of random starts
-    python sweep.py -sw st=1,221 -sw th=1       # sliding vs. back-to-back windows
+    python sweep.py -sw st=1,221 -sw la=1       # sliding vs. back-to-back windows
     python sweep.py -sw "ic=0:1:0.25|1|1.05"    # or of given ones
     python sweep.py -j 4                        # cap at 4 figure-drawing workers
     python sweep.py -loss                       # also save a loss curve per point
@@ -53,8 +53,8 @@ everything it produces into that one directory:
     plots/sweep_007/
         manifest.json               # the axes, the constants, the git sha, the run time
         success.csv                 # one row per grid point, every parameter
-        success_v_th.png            # unless -np (success_v_ph.png if th is fixed)
-        action_v_th.png             # the same figure for each run's mean |u|
+        success_v_la.png            # unless -np (success_v_T.png if la is fixed)
+        action_v_la.png             # the same figure for each run's mean |u|
         success_by_start.png        # a bar per start, when the start varies
         occupancy_histogram.png     # binned, against the same starts uncontrolled
         attractor/                  # one png per grid point
@@ -62,15 +62,15 @@ everything it produces into that one directory:
         grad_norm_v_iteration/      # one png per grid point, with -gn
         gradient_along_trajectory/  # one png per grid point, with -gt
 
-The success figure plots the success metric against the training window (or the
-plot horizon, when the window was held fixed);
+The success figure plots the success metric against the lookahead (or the
+duration, when the lookahead was held fixed);
 every other parameter the grid varied gets a panel per combination, and a grid
-with more combinations than one page holds becomes a success_v_th/ directory
+with more combinations than one page holds becomes a success_v_la/ directory
 instead, a file per value of its outermost parameters. initial_condition and
 seed are the exception: runs differing only in where they started are one
 line, the median over bands spanning the ensemble.
 
-Filenames carry only the axes the sweep varied — `lam0p100_th1p000.png` — so a
+Filenames carry only the axes the sweep varied — `la1p000_lam0p100.png` — so a
 constant never repeats across every name in the directory; the manifest and the
 csv hold the rest. Numbers are never reused, so a directory name stays a stable
 reference to one run. -sc with no argument replots the most recent one.
@@ -109,7 +109,7 @@ SWEEP_ROOT = "./plots"
 COUNTER = os.path.join(SWEEP_ROOT, ".sweep_counter")
 
 # what `python sweep.py` with no axes has always done
-DEFAULT_AXES = ("effort_weight=0.05:0.15:0.01", "train_horizon=1.0:2.0:0.25")
+DEFAULT_AXES = ("effort_weight=0.05:0.15:0.01", "lookahead=1.0:2.0:0.25")
 
 
 def claim_sweep_dir():
@@ -172,7 +172,7 @@ def plot_csv(path, save):
         plot_success_by_start(path, save=save)
         plot_occupancy_histogram(path, save=save)
 
-    # an ensemble with the window and horizon held fixed has no x axis for
+    # an ensemble with the lookahead and duration held fixed has no x axis for
     # these two, and the per-start bars above are already its figure
     if not by_start or any(name in varying for name in X_KEYS):
         plot_success(path, save=save)
@@ -214,7 +214,7 @@ def build_base(args, axes):
             ("initial_condition", args.initial_condition),
             ("seed", args.seed),
             ("learning_rate", args.learning_rate),
-            ("plot_horizon", args.plot_horizon),
+            ("duration", args.duration),
             ("stride", args.stride),
             ("iters", args.iters),
         )
@@ -270,7 +270,7 @@ def group_grid(grid):
 def lanes_of(group):
     """A group's points by the training run they share.
 
-    Points that differ only in a nested parameter -- the plot horizon -- are
+    Points that differ only in a nested parameter -- the duration -- are
     prefixes of one run, so they share a lane; everything batchable tells
     lanes apart.
     """
@@ -286,8 +286,8 @@ def lanes_of(group):
 def train_group(group, device, dtype, use_graph):
     """Train one batch of receding-horizon runs: (values, run, success, action) per point.
 
-    Each lane is trained once, to the longest plot horizon in the group, and
-    every point on it is read off that run at its own horizon. Each lane's
+    Each lane is trained once, to the longest duration in the group, and
+    every point on it is read off that run at its own duration. Each lane's
     start is resolved here -- given, or drawn from its seed -- and written back
     into its points' values, so the csv and the captions record where a random
     run actually began. Success is read off the point's stitched trajectory,
@@ -304,10 +304,10 @@ def train_group(group, device, dtype, use_graph):
     settings = group[0]
     integrator = rk4_step if settings["rk4"] else euler_step
     lanes = lanes_of(group)
-    horizons = sorted({values["plot_horizon"] for values in group})
+    durations = sorted({values["duration"] for values in group})
 
     # one start per lane, so an ensemble of starts rides the batch axis like
-    # lambda does rather than splitting the grid, and every horizon read off a
+    # lambda does rather than splitting the grid, and every duration read off a
     # lane shares its start
     for points in lanes:
         start, seed = resolve_start(points[0])
@@ -317,10 +317,10 @@ def train_group(group, device, dtype, use_graph):
 
     heads = [points[0] for points in lanes]
     runs = train_receding_prefixes(
-        horizons,
+        durations,
         state0=[values["initial_condition"] for values in heads],
         batch=len(lanes),
-        window=[values["train_horizon"] for values in heads],
+        window=[values["lookahead"] for values in heads],
         stride=settings["stride"],
         iters=settings["iters"],
         learning_rate=[values["learning_rate"] for values in heads],
@@ -342,7 +342,7 @@ def train_group(group, device, dtype, use_graph):
         )
         for points, lane_runs in zip(lanes, runs)
         for values in points
-        for run in [lane_runs[horizons.index(values["plot_horizon"])]]
+        for run in [lane_runs[durations.index(values["duration"])]]
     ]
 
 
@@ -380,8 +380,8 @@ def draw_point(job):
         state0=values["initial_condition"],
         seed=values["seed"],
         lr=values["learning_rate"],
-        train_horizon=values["train_horizon"],
-        plot_horizon=values["plot_horizon"],
+        lookahead=values["lookahead"],
+        duration=values["duration"],
         stride=values["stride"],
         iters=values["iters"],
         penalize_effort=values["penalize_effort"],
@@ -552,7 +552,7 @@ if __name__ == "__main__":
         help="seed for the random start (default: one drawn for the whole grid)",
     )
     parser.add_argument("-lr", "--learning_rate", type=float, default=None)
-    parser.add_argument("-ph", "--plot_horizon", type=float, default=None)
+    parser.add_argument("-T", "--duration", type=float, default=None)
     parser.add_argument("-st", "--stride", type=int, default=None)
     parser.add_argument("-i", "--iters", type=int, default=None)
 
