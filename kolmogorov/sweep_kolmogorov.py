@@ -1,7 +1,7 @@
 """Sweep receding-horizon control of Kolmogorov flow over a grid of run parameters.
 
-    .venv/bin/python kolmogorov/sweep_kolmogorov.py -sw seed=0:7:1 -sw lam=0.01,0.1,1 -ph 4
-    .venv/bin/python kolmogorov/sweep_kolmogorov.py -sw seed=0:63:1 -sw ph=25,50,100   # one run to 100, read at 25 and 50
+    .venv/bin/python kolmogorov/sweep_kolmogorov.py -sw seed=0:7:1 -sw lam=0.01,0.1,1 -T 4
+    .venv/bin/python kolmogorov/sweep_kolmogorov.py -sw seed=0:63:1 -sw T=25,50,100    # one run to 100, read at 25 and 50
     .venv/bin/python kolmogorov/sweep_kolmogorov.py -sw seed=0:31:1 -sw modes=4567,567  # with and without the throttle
     .venv/bin/python kolmogorov/sweep_kolmogorov.py -sc plots/sweep_040/success.csv     # replot a finished sweep
     .venv/bin/python kolmogorov/sweep_kolmogorov.py ... --dry-run                       # print the plan only
@@ -9,8 +9,8 @@
 As sweep.py, with the Kolmogorov parameters (kolmogorov_training.KPARAMS):
 start (seed), λ, learning rate, D* and softness are per-lane arrays and ride
 in one batch, compiled once; window, stride, iters, modes, Re and observation
-change the computation and split the grid into groups; the plot horizon is
-nested -- each lane is trained once, to the longest, and shorter horizons are
+change the computation and split the grid into groups; the duration is
+nested -- each lane is trained once, to the longest, and shorter durations are
 read off it. Batches are capped at -b lanes.
 
 An axis is NAME=start:stop:step (inclusive) or NAME=v1,v2,...; modes are
@@ -100,11 +100,11 @@ def train_group(shape, lanes, args):
     # the throttle baseline: mode 4 alone, whatever the run actuates
     flow4 = Kolmogorov(re=values["re"], modes=(4,), dtype=dtype)
     starts = load_starts(values["re"], start_set=values["start_set"])
-    ctrl = Controller(flow, window=values["train_horizon"], stride=values["stride"], iters=values["iters"],
+    ctrl = Controller(flow, window=values["lookahead"], stride=values["stride"], iters=values["iters"],
                       chunk=None if args.chunk == 0 else args.chunk, obs=values["obs"])
     keys = list(lanes)
     lane_vals = [dict(zip(KBATCHABLE, k)) for k in keys]
-    horizon = max(p["plot_horizon"] for pts in lanes.values() for p in pts)
+    horizon = max(p["duration"] for pts in lanes.values() for p in pts)
     rows = []
 
     for lo in range(0, len(keys), args.batch):
@@ -131,7 +131,7 @@ def train_group(shape, lanes, args):
         for i, v in enumerate(chunk):
             lane = run.lane(i)
             for point in lanes[keys[lo + i]]:
-                steps = horizon_steps(point["plot_horizon"], ctrl.window, ctrl.seg)
+                steps = horizon_steps(point["duration"], ctrl.window, ctrl.seg)
                 cut = lane.cut(steps)
                 m = lane_metrics(cut.D[:, 0], cut.a[:-1, 0], v["threshold"], flow.dt, U[: steps + 1, i])
                 m["dead"] = int(run.dead[i])
@@ -223,7 +223,7 @@ def main(argv=None):
     print(f"{len(grid)} grid point(s) in {len(groups)} group(s):")
     for shape, lanes in groups.items():
         desc = ", ".join(f"{KBY_NAME[n].key}={KBY_NAME[n].show(v)}" for n, v in zip(KSHAPING, shape))
-        print(f"  [{desc}]  {len(lanes)} lane(s), to {max(p['plot_horizon'] for ps in lanes.values() for p in ps):g} T_L")
+        print(f"  [{desc}]  {len(lanes)} lane(s), to {max(p['duration'] for ps in lanes.values() for p in ps):g} T_L")
     if args.dry_run:
         return
 

@@ -24,6 +24,7 @@ import numpy as np  # noqa: E402
 
 from kolmogorov import ACTION_BOUND, LYAPUNOV_TIME, STARTS_DIR  # noqa: E402
 from kolmogorov_training import KBY_NAME, KPARAMS, kstem  # noqa: E402
+from params import RENAMED  # noqa: E402
 
 SUCCEEDED_COLOR = "#2a9d8f"
 FAILED_COLOR = "#e76f51"
@@ -138,7 +139,8 @@ def plot_run_summary(flow, lane, values, uncontrolled_D, throttle=None, snaps=No
 
 def read_sweep_csv(path):
     with open(path) as f:
-        rows = list(csv.DictReader(f))
+        # a sweep from before a rename spells the column the old way
+        rows = [{RENAMED.get(k, k): v for k, v in row.items()} for row in csv.DictReader(f)]
     columns = [p.name for p in KPARAMS if p.name in rows[0]]
     varying = [c for c in columns if len({r[c] for r in rows}) > 1]
     return rows, columns, varying
@@ -200,9 +202,9 @@ def plot_success_by_start(path, save=False, threshold=None):
 def plot_occupancy_histogram(path, save=False):
     """Success over the starts, a panel per setting, against the same starts uncontrolled."""
     rows, columns, varying = read_sweep_csv(path)
-    keys = [k for k in varying if k not in ("seed", "plot_horizon")]
+    keys = [k for k in varying if k not in ("seed", "duration")]
     out = os.path.join(os.path.dirname(path), "occupancy_histogram")
-    for ph, page in _groups(rows, ["plot_horizon"]).items():
+    for T, page in _groups(rows, ["duration"]).items():
         lines = _groups(page, keys)
         allv = np.array([float(r["success"]) for r in page] + [float(r["uncontrolled_success"]) for r in page]
                         + [float(r["throttle_success"]) for r in page if r.get("throttle_success")])
@@ -237,10 +239,10 @@ def plot_occupancy_histogram(path, save=False):
                 ax.legend(loc="upper left", fontsize=8)
         for ax in grid[len(lines):]:
             ax.set_visible(False)
-        title = f"Time below D* over {float(ph[0]):g} Lyapunov times per start"
+        title = f"Time below D* over {float(T[0]):g} Lyapunov times per start"
         (grid[0].set_title if single else fig.suptitle)(title)
         fig.tight_layout()
-        _save(fig, out, f"ph{float(ph[0]):g}".replace(".", "p"), save)
+        _save(fig, out, f"T{float(T[0]):g}".replace(".", "p"), save)
 
 
 def plot_sweep_metric(path, save=False):
@@ -253,7 +255,7 @@ def plot_sweep_metric(path, save=False):
     rows, columns, varying = read_sweep_csv(path)
     if "effort_weight" not in varying:
         return
-    page_keys = [k for k in ("threshold", "plot_horizon") if k in varying]
+    page_keys = [k for k in ("threshold", "duration") if k in varying]
     keys = [k for k in varying if k not in ("seed", "effort_weight", *page_keys)]
     out = os.path.join(os.path.dirname(path), "success_v_lam") if page_keys else os.path.dirname(path)
 

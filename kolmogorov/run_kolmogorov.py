@@ -1,13 +1,13 @@
 """Receding-horizon control of 2-D Kolmogorov flow, one run, and its summary figure.
 
-    .venv/bin/python kolmogorov/run_kolmogorov.py -seed 0 -ph 4 -s     # 4 T_L from saved start 0
+    .venv/bin/python kolmogorov/run_kolmogorov.py -seed 0 -T 4 -s      # 4 T_L from saved start 0
     .venv/bin/python kolmogorov/run_kolmogorov.py -modes 5 6 7         # without the mode-4 throttle
     .venv/bin/python kolmogorov/run_kolmogorov.py -dth 0.107 -soft 0.02  # the median as threshold
-    .venv/bin/python kolmogorov/run_kolmogorov.py -zero -ph 4          # zero law, never trained: no control
+    .venv/bin/python kolmogorov/run_kolmogorov.py -zero -T 4           # zero law, never trained: no control
     .venv/bin/python kolmogorov/run_kolmogorov.py -set preburst -seed 3  # from a state 1.5 T_L before a burst
 
-Flags are run_control.py's where they mean the same thing: a window of -th
-Lyapunov times slides along -ph, -st steps at a time; each position trains its
+Flags are run_control.py's where they mean the same thing: a lookahead window of
+-la Lyapunov times slides along a run of -T, -st steps at a time; each position trains its
 own law a = W·o + b for -i Adam iterations, from where the last laws left the
 flow and starting from the last law, and the law is applied for -st steps.
 Success is the fraction of time D < D* (-dth). -lam weights the effort penalty
@@ -61,8 +61,8 @@ def main(argv=None):
     d = kdefaults()
     parser.add_argument("-seed", "--seed", type=int, default=d["seed"], help="saved start to begin from")
     parser.add_argument("-lr", "--learning_rate", type=float, default=d["learning_rate"])
-    parser.add_argument("-th", "--train_horizon", type=float, default=d["train_horizon"])
-    parser.add_argument("-ph", "--plot_horizon", type=float, default=d["plot_horizon"])
+    parser.add_argument("-la", "--lookahead", type=float, default=d["lookahead"])
+    parser.add_argument("-T", "--duration", type=float, default=d["duration"])
     parser.add_argument("-st", "--stride", type=int, default=d["stride"], help="steps between windows")
     parser.add_argument("-i", "--iters", type=int, default=d["iters"])
     parser.add_argument("-lam", "--effort_weight", type=float, default=d["effort_weight"])
@@ -88,7 +88,7 @@ def main(argv=None):
     values["modes"] = tuple(args.modes)
     dtype = jnp.float64 if args.fp64 else jnp.float32
     flow = Kolmogorov(re=args.re, modes=values["modes"], dtype=dtype)
-    ctrl = Controller(flow, window=args.train_horizon, stride=args.stride, iters=args.iters,
+    ctrl = Controller(flow, window=args.lookahead, stride=args.stride, iters=args.iters,
                       chunk=None if args.chunk == 0 else args.chunk, obs=args.obs)
     starts = load_starts(flow.re, flow.n, args.start_set)
     start = jnp.asarray(starts["omega_hat"][args.seed], flow.cdtype)
@@ -99,12 +99,12 @@ def main(argv=None):
     if args.zero:
         init = {"W": jnp.zeros((1, flow.num_modes, ctrl.obs_dim), flow.dtype),
                 "b": jnp.zeros((1, flow.num_modes), flow.dtype)}
-    total_windows = -(-round(args.plot_horizon / args.train_horizon * ctrl.seg) // ctrl.stride)
+    total_windows = -(-round(args.duration / args.lookahead * ctrl.seg) // ctrl.stride)
     snap_every = max(1, total_windows // max(args.snapshots, 1)) if args.snapshots else None
 
     t0 = time.time()
     run = train_receding_horizon(
-        ctrl, start[None], total_horizon=args.plot_horizon,
+        ctrl, start[None], total_horizon=args.duration,
         learning_rate=0.0 if args.zero else args.learning_rate,
         effort_weight=args.effort_weight, threshold=args.threshold, softness=args.softness,
         init=init, key=jax.random.PRNGKey(args.seed), snap_every=snap_every, verbose=args.verbose,
@@ -129,7 +129,7 @@ def main(argv=None):
         ref = starts.get("D_quantiles")
         print(f"zero control: stitched D {'matches' if diff < tol else 'DOES NOT MATCH'} the uncontrolled "
               f"rollout (max relative diff {diff:.2e}, tolerance {tol:g})")
-        print(f"  this start, {args.plot_horizon:g} T_L: mean {U[1:].mean():.4f} std {U[1:].std():.4f} "
+        print(f"  this start, {args.duration:g} T_L: mean {U[1:].mean():.4f} std {U[1:].std():.4f} "
               f"q50/90/95/99 {np.round(q, 4).tolist()}")
         if ref is not None:
             print(f"  Phase 1 (256 lanes × 1000 tu): mean {float(starts['D_mean']):.4f} "

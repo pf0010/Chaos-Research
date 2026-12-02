@@ -488,7 +488,7 @@ def effort_summary(a, bound=0.5):
 # the computation and splits a sweep into groups; `nested` is read off the
 # longest run.
 
-from params import Param, decimal_tag  # noqa: E402
+from params import RENAMED, Param, decimal_tag  # noqa: E402
 
 
 def _decimal(places):
@@ -510,8 +510,8 @@ KPARAMS = (
     Param("threshold", "dth", "-dth", "D* (dissipation threshold)", DEFAULT_THRESHOLD, float, _decimal(3),
           batchable=True),
     Param("softness", "soft", "-soft", "soft-step width", DEFAULT_SOFTNESS, float, _decimal(3), batchable=True),
-    Param("train_horizon", "th", "-th", "RHC window (Lyapunov times)", 1.0, float, _decimal(3)),
-    Param("plot_horizon", "ph", "-ph", "projected horizon (Lyapunov times)", 4.0, float, _decimal(1),
+    Param("lookahead", "la", "-la", "lookahead window (Lyapunov times)", 1.0, float, _decimal(3)),
+    Param("duration", "T", "-T", "run duration (Lyapunov times)", 4.0, float, _decimal(1),
           nested=True),
     Param("stride", "st", "-st", "window stride (steps)", DEFAULT_STRIDE, lambda v: int(float(v)),
           lambda v: f"{int(v):d}"),
@@ -538,6 +538,7 @@ KRESULTS = ("success", "burst_rate", "mean_abs_a", "mean_a2", "frac_over_bound",
 
 def kresolve(name):
     name = name.strip()
+    name = RENAMED.get(name, name)
     if name in KBY_NAME:
         return KBY_NAME[name]
     if name in KBY_KEY:

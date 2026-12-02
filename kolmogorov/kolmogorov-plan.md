@@ -23,7 +23,7 @@ Phases 0–4 built and checked, the Phase 5 pilot run on both actuator sets, and
   | As-shipped control form | = no control | = no control |
 
 - **Phase 2:** fp32, dt = 0.01, (K, M) = (40, 20). The tape is 0.34 MB per lane-step unchunked and 0.010 MB chunked. A 1 T_L gradient takes 0.56 s for 1 lane and 1.55 s for 128. fp64 is ~8× slower at batch 32. fp32 and fp64 gradients have cosine 1.0000 at 0.5, 1 and 2 T_L. A single lane runs at 28 s per T_L.
-- **Phase 3:** for a 0.01 step the loss change is 0.83 of the gradient's prediction up to 1.5 T_L, then 0.77 at 2, 0.69 at 3 and 0.29 at 4 T_L; so `-th 1`. A 0.1 step isn't linear even at 0.25 T_L, so the default lr is 0.001 (Adam moves about 16·lr in law norm).
+- **Phase 3:** for a 0.01 step the loss change is 0.83 of the gradient's prediction up to 1.5 T_L, then 0.77 at 2, 0.69 at 3 and 0.29 at 4 T_L; so `-la 1` (then `-th 1`). A 0.1 step isn't linear even at 0.25 T_L, so the default lr is 0.001 (Adam moves about 16·lr in law norm).
 - **Phase 4:** the equivalence tests are in `test_kolmogorov.py` (17 tests, ~45 s).
 - **Gate:** the constant-action table says mode 4 alone, as a throttle, solves the D* = 0.2 task. The first 4 T_L run (seed 0) learned mostly a slow a₁ throttle. Decided: sweep both actuator sets.
 - **Phase 5 pilot (sweep_037):** 16 pre-burst starts (`-set preburst`, burst onset 1.50–1.56 T_L in), modes 4567 vs 567, λ ∈ {0.01, 0.1, 1}, D* ∈ {0.2, 0.107}, 4 T_L. Lr, stride and iterations were left at their defaults, and the stride/iteration grid has not been run yet. Each lane's baseline is the constant a₁ throttle at that lane's own mean ‖a‖². At D* = 0.2, both sets reach success 1.000 with no bursts for λ ≤ 0.1, against 0.78 with no control. 4567 at λ = 1 scores 1.000 with mean ‖a‖ 0.063, against 0.854 for the throttle (better on 11/16 starts, worse on none). 567 at λ = 0.1 scores 1.000 with ‖a‖ 0.084, against 0.860. At D* = 0.107 (the median), 567 loses to the throttle on 13–15 of 16 starts. There 4567 at small λ just throttles hard: ‖a‖ 0.5–0.7, over ±0.5 for 33–94% of steps.
@@ -95,7 +95,7 @@ So a₁ = −0.25 would score 100% against any threshold above 0.094 with no fee
 |---|---|
 | `kolmogorov.py` | Adapter over HydroGym: fixed grid / de-alias / control classes with three independent switches and a `shipped=True` shorthand; a pure `step(omega_hat, action)` built on `RK4_CN`; spectral dissipation D = ν⟨ω²⟩, energy and energy input; the probe observation; attractor starts; `DT`, `LYAPUNOV_EXP` constants once measured. |
 | `kolmogorov_training.py` | JAX port of the receding-horizon loop. |
-| `run_kolmogorov.py` | Single-run CLI, flags named as in `run_control.py` (`-th -ph -st -i -lr -lam -seed`) plus `-re`, `-dth` (threshold), `-modes`. |
+| `run_kolmogorov.py` | Single-run CLI, flags named as in `run_control.py` (`-la -T -st -i -lr -lam -seed`; `-th -ph` before the 2026-12-02 rename) plus `-re`, `-dth` (threshold), `-modes`. |
 | `sweep_kolmogorov.py`, `kolmogorov_figures.py` | Batched sweeps and figures (Phase 6). |
 | `test_kolmogorov.py` | Equivalence tests in the style of `test_fast_paths.py`, run as `.venv/bin/python kolmogorov/test_kolmogorov.py`. |
 
@@ -148,7 +148,7 @@ Forward and gradient time and peak memory against batch size, dtype and (K, M); 
 - Gradient equals finite differences (fp64, short window).
 - Checkpointed gradient equals plain.
 - A vmapped lane equals the lane alone.
-- Loss-change-vs-prediction against window length, which sets `-th`.
+- Loss-change-vs-prediction against window length, which sets `-la`.
 
 ### 4. Receding loop
 Ports of the `test_fast_paths.py` equivalences: one window is a plain run, hand-off of state and law, Adam carry, prefixes, frozen finished lanes; `window_update` compiles exactly once.
@@ -173,5 +173,5 @@ A few lanes started ~1.5 T_L before an uncontrolled burst, 4 T_L horizon, agains
 
 - `.venv/bin/python kolmogorov/test_kolmogorov.py` passes (fp64 for exact comparisons).
 - `venv/bin/python test_fast_paths.py` still passes, showing the Lorenz side is untouched.
-- `.venv/bin/python kolmogorov/run_kolmogorov.py -seed 0 -ph 4 -s` produces the summary figure, and the same command with zero control reproduces the uncontrolled D statistics from Phase 1.
+- `.venv/bin/python kolmogorov/run_kolmogorov.py -seed 0 -T 4 -s` produces the summary figure, and the same command with zero control reproduces the uncontrolled D statistics from Phase 1.
 - A small sweep (`-sw seed=0:7:1 -sw lam=…`) writes a complete `plots/sweep_NNN/` directory.
