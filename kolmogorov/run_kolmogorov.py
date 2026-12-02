@@ -104,7 +104,7 @@ def main(argv=None):
 
     t0 = time.time()
     run = train_receding_horizon(
-        ctrl, start[None], total_horizon=args.duration,
+        ctrl, start[None], duration=args.duration,
         learning_rate=0.0 if args.zero else args.learning_rate,
         effort_weight=args.effort_weight, threshold=args.threshold, softness=args.softness,
         init=init, key=jax.random.PRNGKey(args.seed), snap_every=snap_every, verbose=args.verbose,

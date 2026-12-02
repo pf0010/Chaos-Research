@@ -762,6 +762,11 @@ if __name__ == "__main__":
                 )
             )
 
+        # after every group rather than after the figures: the csv is the
+        # result, and a figure that fails to draw -- or a sweep stopped while
+        # drawing, or in a later group -- must not take what was trained with it
+        write_csv(csv_path, rows, axis_names)
+
     trained = time.monotonic() - started
     print(f"\ntrained {len(grid)} points in {trained:.1f}s")
 
@@ -783,8 +788,6 @@ if __name__ == "__main__":
     total = time.monotonic() - started
     print(f"finished in {total:.1f}s")
     record_elapsed(manifest_path, trained, total)
-
-    write_csv(csv_path, rows, axis_names)
 
     # a finished sweep is usually headless, so write the figure rather than
     # blocking on a window nobody is watching

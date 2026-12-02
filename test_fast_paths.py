@@ -27,7 +27,7 @@ from lorenz import (
     rollout_numpy,
     rollout_numpy_batched,
 )
-from params import resolve_start
+from params import frange, resolve_start
 from training import (
     BatchedAdam,
     WindowTrainer,
@@ -629,6 +629,21 @@ def test_random_start_is_reproducible():
         return
 
     raise AssertionError("a given start and a seed together should have been refused")
+
+
+def test_a_range_stops_at_its_stop():
+    """A swept range includes its stop when a step lands on it, and never passes it."""
+    assert frange(0.05, 0.15, 0.01) == [round(0.05 + 0.01 * n, 6) for n in range(11)]
+    assert frange(1.0, 2.0, 0.25) == [1.0, 1.25, 1.5, 1.75, 2.0]
+    assert frange(0, 31, 1) == list(range(32))
+
+    # a span that is not a whole number of steps ends short of the stop: the
+    # half-step tolerance this had would have trained 0.6 and 1.2 here
+    assert frange(0, 0.5, 0.2) == [0.0, 0.2, 0.4]
+    assert frange(0, 1, 0.4) == [0.0, 0.4, 0.8]
+    assert frange(1, 2, 0.3) == [1.0, 1.3, 1.6, 1.9]
+
+    assert frange(2, 1, 0.5) == []
 
 
 def _same_run(read, alone):

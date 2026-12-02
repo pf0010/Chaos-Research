@@ -18,6 +18,7 @@ Nothing here imports torch or matplotlib; sweep.py leans on that.
 """
 
 import itertools
+import math
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -360,23 +361,18 @@ def draw_seed():
 
 
 def frange(start, stop, step):
-    """Inclusive of stop, with a tolerance so 0.15 isn't dropped by float error."""
+    """Inclusive of stop, with a tolerance so 0.15 isn't dropped by float error.
+
+    The tolerance is a billionth of a step, not a share of one: anything
+    looser lets a range whose span is not a whole number of steps run past its
+    stop, and `0:0.5:0.2` would train 0.6.
+    """
     if step <= 0:
         raise SystemExit(f"step must be positive, got {step}")
 
-    values = []
-    n = 0
+    count = math.floor((stop - start) / step + 1e-9)
 
-    while True:
-        value = round(start + n * step, 6)
-
-        if value > stop + step / 2:
-            break
-
-        values.append(value)
-        n += 1
-
-    return values
+    return [round(start + n * step, 6) for n in range(count + 1)]
 
 
 def parse_range(text, spec):

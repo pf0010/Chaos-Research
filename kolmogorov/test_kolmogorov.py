@@ -172,7 +172,10 @@ from kolmogorov_training import (  # noqa: E402
     Controller,
     adam_init,
     adam_update,
+    burst_rate,
     init_params,
+    lane_metrics,
+    success,
     train_receding_horizon,
     train_receding_prefixes,
 )
@@ -261,9 +264,9 @@ def _by_hand(c, state, params, adam, lr, lam, dstar, soft):
     return state, params, adam, np.array(D), np.array(A)
 
 
-def _run(c, starts, params, horizon, lr=0.01, **kw):
+def _run(c, starts, params, duration, lr=0.01, **kw):
     return train_receding_horizon(
-        c, starts, total_horizon=horizon, learning_rate=lr, effort_weight=KNOBS["lam"],
+        c, starts, duration=duration, learning_rate=lr, effort_weight=KNOBS["lam"],
         threshold=KNOBS["dstar"], softness=KNOBS["soft"], init=params, **kw
     )
 
@@ -274,7 +277,7 @@ def _close(a, b, tol=1e-10):
 
 
 def test_one_window_is_a_plain_run():
-    """stride = window, horizon = window: one window's training, then the law for the window."""
+    """stride = window, duration = window: one window's training, then the law for the window."""
     flow, c, starts, params = _setup(batch=1, stride=20)
     assert c.seg == 20
     run = _run(c, starts, params, TINY)
@@ -319,9 +322,9 @@ def test_adam_carries_across_overlapping_windows():
 
 def test_prefix_equals_a_shorter_run():
     flow, c, starts, params = _setup(batch=2, stride=5)
-    horizons = [TINY, 2.5 * TINY]
+    durations = [TINY, 2.5 * TINY]
     prefixes = train_receding_prefixes(
-        c, starts, horizons, learning_rate=0.01, effort_weight=KNOBS["lam"], threshold=KNOBS["dstar"],
+        c, starts, durations, learning_rate=0.01, effort_weight=KNOBS["lam"], threshold=KNOBS["dstar"],
         softness=KNOBS["soft"], init=params,
     )
     short = _run(c, starts, params, TINY)
@@ -335,7 +338,7 @@ def test_prefix_equals_a_shorter_run():
 
 
 def test_finished_lanes_stay_frozen():
-    """A lane with a shorter horizon keeps its last law and stops recording; the other lane is unaffected."""
+    """A lane with a shorter duration keeps its last law and stops recording; the other lane is unaffected."""
     flow, c, starts, params = _setup(batch=2, stride=5)
     run = _run(c, starts, params, [TINY, 2 * TINY])
     assert run.windows.tolist() == [4, 8]
@@ -355,7 +358,7 @@ def test_window_update_compiles_once():
     """Per-lane λ, lr, D*, softness and starts are arguments: new values reuse the compiled window."""
     flow, c, starts, params = _setup(batch=2, stride=5)
     _run(c, starts, params, TINY)
-    train_receding_horizon(c, starts[::-1], total_horizon=2 * TINY, learning_rate=[0.02, 0.005],
+    train_receding_horizon(c, starts[::-1], duration=2 * TINY, learning_rate=[0.02, 0.005],
                            effort_weight=[0.0, 1.0], threshold=[0.1, 0.3], softness=[0.01, 0.1], init=params)
     assert c.traces == 1, c.traces
 
@@ -368,6 +371,25 @@ def test_a_non_finite_lane_is_frozen_and_the_rest_carry_on():
     assert np.isfinite(run.D[:, 1]).all()
     good = _run(c, starts[1:], _lane_batch(params, 1), TINY)
     assert _close(run.D[:, 1], good.D[:, 0], 1e-9)
+
+
+def test_a_lane_that_blows_up_is_not_scored_on_its_quiet_start():
+    """Non-finite steps inside a lane's own run are time above D*; padding past it is not."""
+    D = np.full((11, 2), np.nan)
+    D[:, 0] = 0.1  # quiet throughout
+    D[:3, 1] = 0.1  # quiet for two steps, then non-finite
+
+    assert success(D, 0.2).tolist() == [1.0, 0.2]
+    quiet, blown = burst_rate(D, 0.2, 0.01)
+    assert quiet == 0 and blown == burst_rate(np.where(np.isnan(D), 1.0, D), 0.2, 0.01)[1] > 0
+
+    # told that lane 1 only ran two steps, the same nan is padding
+    assert success(D, 0.2, steps=[10, 2]).tolist() == [1.0, 1.0]
+    assert burst_rate(D, 0.2, 0.01, steps=[10, 2]).tolist() == [0.0, 0.0]
+
+    # and the csv's columns, which are read off one lane's own steps
+    m = lane_metrics(D[:, 1], np.zeros((10, 4)), 0.2, 0.01)
+    assert m["success"] == 0.2 and m["burst_rate"] > 0, m
 
 
 if __name__ == "__main__":

@@ -46,7 +46,7 @@ from kolmogorov_training import (
     Controller,
     _parse_modes,
     constant_throttle_D,
-    horizon_steps,
+    duration_steps,
     init_params,
     kcsv_value,
     kdefaults,
@@ -104,7 +104,7 @@ def train_group(shape, lanes, args):
                       chunk=None if args.chunk == 0 else args.chunk, obs=values["obs"])
     keys = list(lanes)
     lane_vals = [dict(zip(KBATCHABLE, k)) for k in keys]
-    horizon = max(p["duration"] for pts in lanes.values() for p in pts)
+    longest = max(p["duration"] for pts in lanes.values() for p in pts)
     rows = []
 
     for lo in range(0, len(keys), args.batch):
@@ -116,22 +116,22 @@ def train_group(shape, lanes, args):
         init = {k: jnp.concatenate([i[k] for i in inits]) for k in ("W", "b")}
         t0 = time.time()
         run = train_receding_horizon(
-            ctrl, s0, total_horizon=horizon,
+            ctrl, s0, duration=longest,
             learning_rate=[v["learning_rate"] for v in chunk],
             effort_weight=[v["effort_weight"] for v in chunk],
             threshold=[v["threshold"] for v in chunk],
             softness=[v["softness"] for v in chunk],
             init=init, verbose=args.verbose,
         )
-        print(f"  {len(chunk)} lane(s) to {horizon:g} T_L in {time.time() - t0:.0f}s", flush=True)
+        print(f"  {len(chunk)} lane(s) to {longest:g} T_L in {time.time() - t0:.0f}s", flush=True)
         U = ctrl.uncontrolled(s0, int(run.steps.max()))
 
-        # every (lane, horizon) cut, then one batched throttle run per horizon
+        # every (lane, duration) cut, then one batched throttle run per duration
         cuts = []
         for i, v in enumerate(chunk):
             lane = run.lane(i)
             for point in lanes[keys[lo + i]]:
-                steps = horizon_steps(point["duration"], ctrl.window, ctrl.seg)
+                steps = duration_steps(point["duration"], ctrl.window, ctrl.seg)
                 cut = lane.cut(steps)
                 m = lane_metrics(cut.D[:, 0], cut.a[:-1, 0], v["threshold"], flow.dt, U[: steps + 1, i])
                 m["dead"] = int(run.dead[i])

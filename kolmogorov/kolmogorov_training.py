@@ -1,14 +1,14 @@
 """Receding-horizon control of Kolmogorov flow: the JAX port of training.py's loop.
 
 The method is train_receding_horizon's (training.py:627), unchanged in its
-semantics: a window of `window` Lyapunov times slides along the horizon,
+semantics: a window of `window` Lyapunov times slides along the run,
 `stride` steps at a time. At each position a feedback law a = W·o + b is trained
 for `iters` Adam iterations by backprop through the integrator, from where the
 previous laws left the flow and starting from the previous law. The law is then
 applied -- as it finished, not as it stood at the last gradient -- for `stride`
-steps, and the window moves on. Windows near the end look past the horizon
-rather than shrinking, so a run to a shorter horizon is exactly the start of a
-run to a longer one. Adam carries across windows that overlap and starts afresh
+steps, and the window moves on. Windows near the end look past the run's end
+rather than shrinking, so a run of a shorter duration is exactly the start of a
+run of a longer one. Adam carries across windows that overlap and starts afresh
 on a stride of a whole window.
 
 What is different is the system, not the loop:
@@ -65,10 +65,10 @@ def window_steps(window, dt, chunk):
     return max(1, int(round(raw / chunk))) * chunk
 
 
-def horizon_steps(horizon, window, seg):
-    """As training.horizon_steps: counted in windows, so a multiple of the window is
+def duration_steps(duration, window, seg):
+    """As training.duration_steps: counted in windows, so a multiple of the window is
     exactly that many windows of steps."""
-    return int(round(horizon / window * seg))
+    return int(round(duration / window * seg))
 
 
 def obs_scaling(flow, kind, stats=None):
@@ -284,7 +284,7 @@ class KolmogorovRun(NamedTuple):
         )
 
     def cut(self, steps):
-        """The start of this (single-lane or common-horizon) run, ending at step `steps`."""
+        """The start of this (single-lane or common-duration) run, ending at step `steps`."""
         whole = -(-steps // self.stride)
         rows = whole * self.iters
         a = self.a[: steps + 1].copy()
@@ -311,7 +311,7 @@ def _per_lane(value, batch, dtype):
 def train_receding_horizon(
     controller: Controller,
     starts,
-    total_horizon=4.0,
+    duration=4.0,
     learning_rate=DEFAULT_LR,
     effort_weight=DEFAULT_EFFORT_WEIGHT,
     threshold=DEFAULT_THRESHOLD,
@@ -321,9 +321,9 @@ def train_receding_horizon(
     snap_every=None,
     verbose=False,
 ):
-    """A window sliding along `total_horizon` Lyapunov times, a law per position.
+    """A window sliding along `duration` Lyapunov times, a law per position.
 
-    `starts` is (B, n, n//2+1), one ω̂ per lane. `total_horizon`,
+    `starts` is (B, n, n//2+1), one ω̂ per lane. `duration`,
     `learning_rate`, `effort_weight`, `threshold` and `softness` may each be per
     lane. A lane that runs out of windows first sits out the rest with a
     learning rate of zero, which leaves its law exactly where it was.
@@ -335,10 +335,10 @@ def train_receding_horizon(
     batch = states.shape[0]
     rdt = flow.dtype
 
-    horizons = np.broadcast_to(np.asarray(total_horizon, dtype=float), (batch,))
-    totals = np.array([horizon_steps(h, c.window, c.seg) for h in horizons])
+    durations = np.broadcast_to(np.asarray(duration, dtype=float), (batch,))
+    totals = np.array([duration_steps(d, c.window, c.seg) for d in durations])
     if (totals < 1).any():
-        raise ValueError("the total horizon must be a step or more")
+        raise ValueError("the duration must be a step or more")
     total = int(totals.max())
     windows = -(-totals // c.stride)
     n = int(windows.max())
@@ -429,17 +429,17 @@ def train_receding_horizon(
     )
 
 
-def train_receding_prefixes(controller, starts, horizons, **kwargs):
-    """Runs to several total horizons, trained once to the longest and cut.
+def train_receding_prefixes(controller, starts, durations, **kwargs):
+    """Runs of several durations, trained once to the longest and cut.
 
-    Returns, per lane, one single-lane KolmogorovRun per horizon in the order
-    given, each equal to what train_receding_horizon to that horizon alone gives.
+    Returns, per lane, one single-lane KolmogorovRun per duration in the order
+    given, each equal to what train_receding_horizon for that duration alone gives.
     """
-    horizons = [float(h) for h in horizons]
-    run = train_receding_horizon(controller, starts, total_horizon=max(horizons), **kwargs)
+    durations = [float(d) for d in durations]
+    run = train_receding_horizon(controller, starts, duration=max(durations), **kwargs)
     lanes = [run.lane(i) for i in range(len(run.windows))]
     return [
-        [lane.cut(horizon_steps(h, controller.window, controller.seg)) for h in horizons]
+        [lane.cut(duration_steps(d, controller.window, controller.seg)) for d in durations]
         for lane in lanes
     ]
 
@@ -447,27 +447,54 @@ def train_receding_prefixes(controller, starts, horizons, **kwargs):
 # -- scoring -------------------------------------------------------------------
 
 
+def _own(D, steps):
+    """(T+1, B) mask of the states each lane ran: all of them, or 0..steps[i].
+
+    A batched run pads D with nan past a lane's own `steps`, and a lane that
+    blew up is nan inside them. Only the step count tells the two apart.
+    """
+    if steps is None:
+        return np.ones(D.shape, bool)
+    steps = np.broadcast_to(np.asarray(steps), D.shape[1:])
+    return np.arange(len(D)).reshape(-1, *[1] * (D.ndim - 1)) <= steps
+
+
 def success(D, threshold, steps=None):
-    """Fraction of steps 1..T with D < D*, per lane. The start isn't the controller's."""
+    """Fraction of steps 1..T with D < D*, per lane. The start isn't the controller's.
+
+    `steps` is each lane's own step count when D is padded past it; None means
+    every row is the lane's own. A non-finite D inside a lane's own steps is a
+    lane that blew up, and is time not spent below D*: dropping those steps
+    would score a lane that died early on the quiet stretch before it.
+    """
     D = np.asarray(D)
     thr = np.broadcast_to(np.asarray(threshold, float), D.shape[1:])
-    body = D[1:]
-    valid = np.isfinite(body)
-    return np.where(valid, body < thr, False).sum(0) / np.maximum(valid.sum(0), 1)
+    own = _own(D, steps)[1:]
+    return (own & (D[1:] < thr)).sum(0) / np.maximum(own.sum(0), 1)
 
 
-def burst_rate(D, threshold, dt):
-    """Upward crossings of D* per Lyapunov time, per lane."""
+def burst_rate(D, threshold, dt, steps=None):
+    """Upward crossings of D* per Lyapunov time, per lane, over its own `steps` (as success).
+
+    A non-finite D counts as above D*, so a lane that blows up from below it
+    has that as an onset, and its rate is over the whole span it was meant to
+    run rather than the part that stayed finite.
+    """
     D = np.asarray(D)
     thr = np.broadcast_to(np.asarray(threshold, float), D.shape[1:])
-    above = D > thr
-    onsets = (above[1:] & ~above[:-1]).sum(0)
-    span = np.isfinite(D).sum(0) * dt / LYAPUNOV_TIME
+    own = _own(D, steps)
+    above = ~(D <= thr)
+    onsets = (above[1:] & ~above[:-1] & own[1:]).sum(0)
+    span = own.sum(0) * dt / LYAPUNOV_TIME
     return onsets / np.maximum(span, 1e-12)
 
 
 def effort_summary(a, bound=0.5):
-    """Mean ‖a‖, mean ‖a‖², and the fraction of steps with any |a_j| over `bound`."""
+    """Mean ‖a‖, mean ‖a‖², and the fraction of steps with any |a_j| over `bound`.
+
+    Over the steps with a finite action: a lane that blew up has none after it
+    did, so this is the effort it actually applied.
+    """
     a = np.asarray(a)
     ok = np.isfinite(a).all(-1)
     norm = np.linalg.norm(np.where(ok[..., None], a, 0), axis=-1)
