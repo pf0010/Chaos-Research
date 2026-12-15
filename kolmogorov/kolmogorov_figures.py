@@ -3,6 +3,9 @@
     plot_run_summary         one run: D(t) against D* beside no control and the
                              constant throttle, the actions, the training loss,
                              and vorticity snapshots controlled and not
+    animate_run              one run as a film: the vorticity controlled beside
+                             uncontrolled, over D(t) and the actions with the
+                             time marked
     plot_success_by_start    a bar per start (figures.py:1185's layout)
     plot_occupancy_histogram success over the starts against no control
                              (figures.py:1273's layout)
@@ -132,6 +135,104 @@ def plot_run_summary(flow, lane, values, uncontrolled_D, throttle=None, snaps=No
     fig.text(0.5, -0.01, _caption(values), ha="center", fontsize=8, wrap=True)
     fig.tight_layout()
     return _save(fig, out_dir, kstem(values, name_keys or [p.name for p in KPARAMS if p.sweepable]), save), m
+
+
+def animate_run(flow, lane, values, uncontrolled_D, frames, uncontrolled_frames, frame_every, throttle=None,
+                fps=30, out_dir=str(STARTS_DIR / "run"), name_keys=None, verbose=True):
+    """One lane as a film: ω controlled beside ω uncontrolled, over D(t) and the actions.
+
+    `frames` and `uncontrolled_frames` are ω in physical space every
+    `frame_every` steps from the start, (F, n, n) each. Written as an mp4 where
+    ffmpeg is installed and as a gif where it is not; returns the path.
+
+    Of `flow` only dt and modes are read, so a sweep drawing in other processes
+    can hand over a stand-in that pickles.
+    """
+    from matplotlib import animation
+
+    dt = flow.dt
+    steps = int(lane.steps[0])
+    t = np.arange(steps + 1) * dt / LYAPUNOV_TIME
+    D = lane.D[:, 0]
+    a = lane.a[:, 0]
+    dstar = values["threshold"]
+    count = min(len(frames), len(uncontrolled_frames), steps // frame_every + 1)
+    at = np.arange(count) * frame_every  # the step each frame shows
+
+    # one colour scale for the whole film, so a burst reads as one. Not the
+    # largest value: a lane that blew up would wash every other frame out
+    both = np.abs(np.concatenate([frames[:count].ravel(), uncontrolled_frames[:count].ravel()]).astype(np.float32))
+    both = both[np.isfinite(both)]
+    vmax = float(np.percentile(both, 99.9)) if both.size else 1.0
+
+    fig = plt.figure(figsize=(11, 9.4), dpi=100, layout="constrained")
+    fig.get_layout_engine().set(rect=(0, 0.045, 1, 0.955))  # the caption's strip along the bottom
+    gs = fig.add_gridspec(3, 2, height_ratios=[2.3, 1, 0.75])
+    image = {}
+    panels = (("controlled", frames, D, SUCCEEDED_COLOR), ("no control", uncontrolled_frames, uncontrolled_D, UNCONTROLLED_COLOR))
+    for col, (label, fields, _, _) in enumerate(panels):
+        ax = fig.add_subplot(gs[0, col])
+        image[label] = ax.imshow(np.asarray(fields[0].T, np.float32), origin="lower", cmap="RdBu_r", vmin=-vmax, vmax=vmax,
+                                 extent=(0, 2 * np.pi, 0, 2 * np.pi), interpolation="bilinear")
+        ax.set_xticks([])
+        ax.set_yticks([])
+    fig.colorbar(image["no control"], ax=[im.axes for im in image.values()], shrink=0.85, pad=0.02, label="vorticity ω")
+
+    ax_d = fig.add_subplot(gs[1, :])
+    ax_d.plot(t, uncontrolled_D, color=UNCONTROLLED_COLOR, lw=1, label="no control")
+    if throttle is not None:
+        ax_d.plot(t, throttle[0], color=THROTTLE_COLOR, lw=1, label=f"constant a₁ = {throttle[1]:+.3f}")
+    ax_d.plot(t, D, color=SUCCEEDED_COLOR, lw=1.4, label="controlled")
+    ax_d.axhline(dstar, color="black", ls="--", lw=1, label=f"D* = {dstar:g}")
+    ax_d.set_ylabel("dissipation D")
+    ax_d.set_xlim(t[0], t[-1])
+    ax_d.legend(loc="upper right", fontsize=8, ncol=4)
+    ax_d.grid(alpha=0.25)
+    dots = [ax_d.plot([], [], "o", color=color, ms=6, zorder=5)[0] for *_, color in panels]
+
+    ax_a = fig.add_subplot(gs[2, :], sharex=ax_d)
+    for j, k in enumerate(flow.modes):
+        ax_a.plot(t, a[:, j], lw=1, label=f"a (k={k})")
+    ax_a.set_ylabel("action")
+    ax_a.set_xlabel("time (Lyapunov times)")
+    ax_a.legend(loc="upper right", fontsize=8, ncol=len(flow.modes))
+    ax_a.grid(alpha=0.25)
+    cursors = [ax.axvline(t[0], color="black", lw=0.9, alpha=0.7) for ax in (ax_d, ax_a)]
+
+    fig.text(0.5, 0.004, _caption(values), ha="center", fontsize=7, wrap=True)
+    title = fig.suptitle("")
+
+    def draw(i):
+        step = at[i]
+        for (label, fields, series, _), dot in zip(panels, dots):
+            image[label].set_data(np.asarray(fields[i].T, np.float32))
+            now = series[step]
+            # red while the flow is in a burst, or after it has blown up
+            image[label].axes.set_title(f"ω, {label}   ·   D = {now:.3f}", fontsize=10,
+                                        color="black" if now < dstar else FAILED_COLOR)
+            dot.set_data([t[step]], [now])
+        for cursor in cursors:
+            cursor.set_xdata([t[step], t[step]])
+        title.set_text(f"Kolmogorov flow, receding-horizon control   ·   t = {t[step]:5.2f} T_L")
+
+    # laid out once on the first frame, then held: a title changing width must not shift the panels
+    draw(0)
+    fig.canvas.draw()
+    fig.set_layout_engine("none")
+
+    os.makedirs(out_dir, exist_ok=True)
+    stem = os.path.join(out_dir, kstem(values, name_keys or [p.name for p in KPARAMS if p.sweepable]))
+    film = animation.FuncAnimation(fig, draw, frames=count, interval=1000 / fps)
+    if animation.writers.is_available("ffmpeg"):
+        path = stem + ".mp4"
+        film.save(path, writer=animation.FFMpegWriter(fps=fps, codec="h264", extra_args=["-pix_fmt", "yuv420p"]))
+    else:
+        path = stem + ".gif"
+        film.save(path, writer=animation.PillowWriter(fps=fps))
+    plt.close(fig)
+    if verbose:
+        print(f"wrote {path} ({count} frames, {count / fps:.0f}s at {fps} fps)")
+    return path
 
 
 # -- sweeps ----------------------------------------------------------------------

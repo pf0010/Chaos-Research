@@ -5,6 +5,8 @@
     .venv/bin/python kolmogorov/run_kolmogorov.py -dth 0.107 -soft 0.02  # the median as threshold
     .venv/bin/python kolmogorov/run_kolmogorov.py -zero -T 4           # zero law, never trained: no control
     .venv/bin/python kolmogorov/run_kolmogorov.py -set preburst -seed 3  # from a state 1.5 T_L before a burst
+    .venv/bin/python kolmogorov/run_kolmogorov.py -set preburst -seed 3 -T 8 -anim  # and an mp4 of the flow
+    .venv/bin/python kolmogorov/run_kolmogorov.py -like plots/sweep_042/lane_runs/T8p0_lam10p000_seed3.json -anim
 
 Flags are run_control.py's where they mean the same thing: a lookahead window of
 -la Lyapunov times slides along a run of -T, -st steps at a time; each position trains its
@@ -21,6 +23,16 @@ law has to beat.
 Starts are a saved set indexed by -seed: random attractor states by default
 (kolmogorov_measure.py starts), or with -set preburst states ~1.5 T_L before
 an uncontrolled burst (kolmogorov_measure.py preburst).
+
+-anim writes an animation of the run beside the figure's files: the vorticity
+controlled and uncontrolled side by side, over D(t) and the actions with the
+time marked, a frame every -fe steps (sweep_kolmogorov.py -anim does the same
+for the lanes of a sweep, batched). -like takes the json a run or a sweep
+lane saved (lane_runs/*.json) and makes its parameters the defaults, so a
+sweep's lane is trained again here as it was there; flags given as well still
+win. A lane trained alone and the same lane in a sweep's batch are compiled
+differently, so in float32 they agree to roundoff grown by the chaos, not bit
+for bit.
 """
 
 import argparse
@@ -35,14 +47,17 @@ import numpy as np
 from kolmogorov import LYAPUNOV_TIME, STARTS_DIR, Kolmogorov, check_seeds, load_starts
 from kolmogorov_training import (
     DEFAULT_CHUNK,
+    KBY_NAME,
     KPARAMS,
     Controller,
     constant_throttle_D,
+    controlled_frames,
     kdefaults,
     kstem,
     lane_metrics,
     throttle_amplitude,
     train_receding_horizon,
+    uncontrolled_frames,
 )
 
 
@@ -56,9 +71,28 @@ def uncontrolled_states_at(flow, start, step_indices):
     return np.stack(out)
 
 
+def like_defaults(path):
+    """The parameters of a saved run -- the json run_kolmogorov.py -s or a sweep's lane_runs/ wrote."""
+    from params import RENAMED
+
+    with open(path) as f:
+        saved = json.load(f)["values"]
+    # a run from before a rename spells the parameter the old way
+    saved = {RENAMED.get(k, k): v for k, v in saved.items()}
+    return {k: v for k, v in saved.items() if k in KBY_NAME}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     d = kdefaults()
+    # -like is read ahead of the rest: it is where their defaults come from
+    like = argparse.ArgumentParser(add_help=False)
+    like.add_argument("-like", "--like")
+    like = like.parse_known_args(argv)[0].like
+    if like:
+        d.update(like_defaults(like))
+    parser.add_argument("-like", "--like", metavar="JSON",
+                        help="a saved run's json (a sweep's lane_runs/*.json): its parameters become the defaults")
     parser.add_argument("-seed", "--seed", type=int, default=d["seed"], help="saved start to begin from")
     parser.add_argument("-lr", "--learning_rate", type=float, default=d["learning_rate"])
     parser.add_argument("-la", "--lookahead", type=float, default=d["lookahead"])
@@ -76,6 +110,11 @@ def main(argv=None):
     parser.add_argument("-chunk", "--chunk", type=int, default=DEFAULT_CHUNK,
                         help="steps per checkpointed chunk; 0 for none")
     parser.add_argument("-snaps", "--snapshots", type=int, default=5, help="vorticity snapshots in the figure")
+    parser.add_argument("-anim", "--animate", action="store_true",
+                        help="write an animation of the vorticity, controlled beside uncontrolled, to -o")
+    parser.add_argument("-fe", "--frame_every", type=int, default=10,
+                        help="steps between animation frames; must divide -st (default: %(default)s)")
+    parser.add_argument("-fps", "--fps", type=int, default=30, help="animation frames a second (default: %(default)s)")
     parser.add_argument("-o", "--out_dir", default=str(STARTS_DIR / "run"))
     parser.add_argument("-s", "--save", action="store_true")
     parser.add_argument("--fp64", action="store_true")
@@ -86,6 +125,9 @@ def main(argv=None):
 
     values = {p.name: getattr(args, p.name) for p in KPARAMS}
     values["modes"] = tuple(args.modes)
+    if args.animate and (args.frame_every < 1 or args.stride % args.frame_every):
+        raise SystemExit(f"-fe {args.frame_every} must divide the stride (-st {args.stride}): "
+                         "the frames inside a window are played back a whole number to the stride")
     dtype = jnp.float64 if args.fp64 else jnp.float32
     flow = Kolmogorov(re=args.re, modes=values["modes"], dtype=dtype)
     ctrl = Controller(flow, window=args.lookahead, stride=args.stride, iters=args.iters,
@@ -101,7 +143,9 @@ def main(argv=None):
         init = {"W": jnp.zeros((1, flow.num_modes, ctrl.obs_dim), flow.dtype),
                 "b": jnp.zeros((1, flow.num_modes), flow.dtype)}
     total_windows = -(-round(args.duration / args.lookahead * ctrl.seg) // ctrl.stride)
-    snap_every = max(1, total_windows // max(args.snapshots, 1)) if args.snapshots else None
+    still_every = max(1, total_windows // max(args.snapshots, 1)) if args.snapshots else None
+    # an animation plays every window back from its own first state
+    snap_every = 1 if args.animate else still_every
 
     t0 = time.time()
     run = train_receding_horizon(
@@ -146,19 +190,31 @@ def main(argv=None):
         m["throttle_success"] = float(np.mean(Dt[1:] < args.threshold))
         m["throttle_mean_D"] = float(np.mean(Dt[1:]))
 
+    frames = None
+    if args.animate:
+        t1 = time.time()
+        count = steps // args.frame_every
+        frames = (controlled_frames(ctrl, lane, args.frame_every)[: count + 1],
+                  uncontrolled_frames(flow, start[None], args.frame_every, count)[0])
+        print(f"{count + 1} frames a run, every {args.frame_every} steps, in {time.time() - t1:.0f}s")
+
     snaps = None
     if run.snaps is not None and args.snapshots:
         idx = run.snap_windows * ctrl.stride
-        keep = idx <= steps
+        # the figure's stills are the same windows whether or not every window was kept
+        keep = (idx <= steps) & (run.snap_windows % still_every == 0)
         tc = idx[keep] * flow.dt / LYAPUNOV_TIME
         wc = np.stack([np.asarray(flow.vorticity(jnp.asarray(s[0]))) for s in run.snaps[keep]])
-        wu = uncontrolled_states_at(flow, start, idx[keep])
+        wu = frames[1][idx[keep] // args.frame_every] if frames else uncontrolled_states_at(flow, start, idx[keep])
         snaps = ((tc, wc), (tc, wu))
 
-    from kolmogorov_figures import plot_run_summary
+    from kolmogorov_figures import animate_run, plot_run_summary
 
     path, _ = plot_run_summary(flow, lane, values, U, throttle=throttle, snaps=snaps, save=args.save,
                                out_dir=args.out_dir)
+    if frames:
+        animate_run(flow, lane, values, U, frames[0], frames[1], args.frame_every, throttle=throttle,
+                    fps=args.fps, out_dir=args.out_dir)
     m.update({"seconds": elapsed, "windows": int(run.windows[0]), "dead": int(run.dead[0])})
     print("  " + "  ".join(f"{k} {v:.4f}" if isinstance(v, float) else f"{k} {v}" for k, v in m.items()))
 

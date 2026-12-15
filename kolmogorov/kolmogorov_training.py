@@ -34,6 +34,7 @@ A lane whose state goes non-finite is frozen from then on (learning rate zero)
 and reported, rather than allowed to stop the batch.
 """
 
+import functools
 from typing import NamedTuple, Optional
 
 import jax
@@ -658,3 +659,68 @@ def constant_throttle_D(flow4, states, amplitudes, steps):
         return jax.vmap(lane)(states, amps)
 
     return np.asarray(run(jnp.asarray(states, flow4.cdtype), jnp.asarray(amplitudes, flow4.dtype))).T
+
+
+# -- the frames of a film -------------------------------------------------------
+
+
+@functools.lru_cache(maxsize=8)
+def _free_replay(flow, every, count):
+    def lane(s):
+        def body(s, _):
+            s = flow.rollout(s, every)
+            return s, flow.vorticity(s)
+
+        _, frames = jax.lax.scan(body, s, None, length=count)
+        return jnp.concatenate([flow.vorticity(s)[None], frames])
+
+    return jax.jit(jax.vmap(lane))
+
+
+@functools.lru_cache(maxsize=8)
+def _law_replay(controller, every):
+    flow = controller.flow
+
+    def window(s, W, b):
+        def body(s, _):
+            def step(s, _):
+                return flow.step(s, controller.action({"W": W, "b": b}, s)), None
+
+            s, _ = jax.lax.scan(step, s, None, length=every)
+            return s, flow.vorticity(s)
+
+        _, frames = jax.lax.scan(body, s, None, length=controller.stride // every)
+        return frames
+
+    return jax.jit(jax.vmap(window))
+
+
+def uncontrolled_frames(flow, starts, every, count):
+    """ω (physical) every `every` steps along the uncontrolled run from each start.
+
+    `starts` is (B, n, n//2+1); returns (B, count+1, n, n), each start first.
+    Compiled once for a flow, a spacing, a count and a batch size.
+    """
+    return np.asarray(_free_replay(flow, every, count)(jnp.asarray(starts, flow.cdtype)))
+
+
+def controlled_frames(controller, lane, every):
+    """ω (physical) every `every` steps along one trained lane: (N·stride/every + 1, n, n), the start first.
+
+    The lane must have kept the state at the start of every window
+    (snap_every=1). The frames inside a window are its stride played again
+    from that state under the law the window applied, so each window starts
+    from the run's own state and a replay cannot drift from the run for longer
+    than a stride. Compiled once for a controller, a spacing and a window count.
+    """
+    flow = controller.flow
+    if lane.snaps is None or len(lane.snaps) != len(lane.W):
+        raise ValueError("the lane needs a snapshot at every window: train it with snap_every=1")
+    if every < 1 or controller.stride % every:
+        raise ValueError(f"frames every {every} steps do not divide the stride of {controller.stride}")
+
+    snaps = jnp.asarray(lane.snaps[:, 0], flow.cdtype)
+    inside = _law_replay(controller, every)(snaps, jnp.asarray(lane.W[:, 0], flow.dtype),
+                                            jnp.asarray(lane.b[:, 0], flow.dtype))
+    first = flow.vorticity(snaps[0])[None]
+    return np.asarray(jnp.concatenate([first, inside.reshape(-1, *inside.shape[2:])]))

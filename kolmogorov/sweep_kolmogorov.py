@@ -5,6 +5,8 @@
     .venv/bin/python kolmogorov/sweep_kolmogorov.py -sw seed=0:31:1 -sw modes=4567,567  # with and without the throttle
     .venv/bin/python kolmogorov/sweep_kolmogorov.py -sc plots/sweep_040/success.csv     # replot a finished sweep
     .venv/bin/python kolmogorov/sweep_kolmogorov.py ... --dry-run                       # print the plan only
+    .venv/bin/python kolmogorov/sweep_kolmogorov.py ... -anim                           # and a film of every lane
+    .venv/bin/python kolmogorov/sweep_kolmogorov.py ... -anim lam=1,3,10 seed=0:7:1     # of these lanes only
 
 As sweep.py, with the Kolmogorov parameters (kolmogorov_training.KPARAMS):
 start (seed), λ, learning rate, D* and softness are per-lane arrays and ride
@@ -20,11 +22,40 @@ Each sweep claims the next plots/sweep_NNN (shared numbering with sweep.py)
 and writes success.csv -- the parameters, then success, burst rate, mean |a|
 and the same start's uncontrolled success and burst rate -- a manifest, and
 the success-by-start, occupancy-histogram and success-vs-λ figures.
+
+Each trained lane also gets its own summary in lane_runs/, as run_kolmogorov.py
+-s writes one: a figure of D(t) beside no control and the equal-effort throttle,
+the actions and the window loss; a json of its parameters and metrics; and an
+npz of D, a, the uncontrolled and throttle D, the laws and the training history.
+They are the sweep's own runs, not reruns, at each lane's longest duration (a
+shorter one is the start of it), and without vorticity snapshots, which the
+batch does not keep. -nl skips them.
+
+-anim adds a film of a lane beside its summary, as run_kolmogorov.py -anim
+draws one: the vorticity controlled and uncontrolled, over D(t) and the actions.
+Alone it films every lane; with NAME=SPEC arguments, written as -sw writes an
+axis, the lanes whose parameters are among every one of them. A film is the
+sweep's own run at the lane's longest duration. The training is batched as it
+always is, a batch with a filmed lane keeping its states at every window (17 KB
+a lane a window in float32, so a long sweep of many lanes wants a selection);
+the frames come off the GPU when the batch is done; and the drawing, which is
+matplotlib and so the CPU's, goes to -j processes of its own that carry on while
+the next batch trains. A film is about a minute of one core and 1.4 MB for 8 T_L
+at the default frame every 10 steps.
+
+The csv is rewritten after every batch, so a long sweep that dies keeps what it
+finished.
 """
 
 import argparse
+import concurrent.futures
+import contextlib
 import csv
+import io
 import itertools
+import math
+import multiprocessing
+import types
 import json
 import os
 import time
@@ -46,14 +77,17 @@ from kolmogorov_training import (
     Controller,
     _parse_modes,
     constant_throttle_D,
+    controlled_frames,
     duration_steps,
     init_params,
     kcsv_value,
     kdefaults,
     kresolve,
+    kstem,
     lane_metrics,
     throttle_amplitude,
     train_receding_horizon,
+    uncontrolled_frames,
 )
 from params import parse_range
 from sweep import claim_sweep_dir, git_sha
@@ -93,7 +127,146 @@ def group_grid(grid):
     return groups
 
 
-def train_group(shape, lanes, args):
+def save_lane_run(directory, name_keys, flow, cut, point, metrics, uncontrolled_D, throttle_D, amplitude):
+    """One lane's summary figure, metrics and trajectories, as run_kolmogorov.py -s writes them.
+
+    Drawn from the sweep's own run rather than a rerun of it, so the figure is
+    the run its csv row scores. No vorticity snapshots: the batch does not keep
+    the states.
+    """
+    from kolmogorov_figures import plot_run_summary
+
+    stem = kstem(point, name_keys)
+    # the plotter narrates each file, which from hundreds of lanes buries the log
+    with contextlib.redirect_stdout(io.StringIO()):
+        plot_run_summary(flow, cut, point, uncontrolled_D, throttle=(throttle_D, amplitude), save=True,
+                         out_dir=directory, name_keys=name_keys)
+    with open(os.path.join(directory, stem + ".json"), "w") as f:
+        json.dump({"values": {k: list(v) if isinstance(v, tuple) else v for k, v in point.items()},
+                   "metrics": metrics, "flow": flow.describe()}, f, indent=2)
+    np.savez_compressed(os.path.join(directory, stem + ".npz"), D=cut.D[:, 0], a=cut.a[:, 0], U=uncontrolled_D,
+                        throttle=throttle_D, W=cut.W[:, 0], b=cut.b[:, 0], history=cut.history[:, 0])
+
+
+def longest(points):
+    """Of a lane's points, the one its summary and its film are of: the others are its start."""
+    return max(points, key=lambda p: p["duration"])
+
+
+def matches(point, selection):
+    """Whether a point's parameters are among every NAME: values of `selection` ({} takes every point)."""
+
+    def same(a, b):
+        return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12) if isinstance(a, float) or isinstance(b, float) else a == b
+
+    return all(any(same(point[name], value) for value in values) for name, values in selection.items())
+
+
+FRAME_STARTS = 16  # starts whose uncontrolled frames are computed in one call
+
+
+class Films:
+    """The lanes a sweep films, and the processes that draw them.
+
+    A batch's frames come off the GPU once it is trained; the drawing is the
+    CPU's, in `jobs` processes of their own, so it carries on under the next
+    batch's training. No more than `ahead` films wait with their frames in
+    memory (10 MB each for 8 T_L): past that the sweep waits for one to be drawn.
+    """
+
+    def __init__(self, selection, every, fps, jobs, directory, name_keys):
+        self.selection, self.every, self.fps, self.jobs = selection, every, fps, jobs
+        self.directory, self.name_keys = directory, name_keys
+        self.ahead = 8 * jobs
+        self.pending, self.drawn, self.failed = set(), 0, []
+        # the drawing processes import this module's JAX and must leave the GPU
+        # to the training. Spawned, not forked: a fork of a process holding
+        # CUDA is not safe. This process read the variable when it imported JAX
+        self._platforms = os.environ.get("JAX_PLATFORMS")
+        os.environ["JAX_PLATFORMS"] = "cpu"
+        self.pool = concurrent.futures.ProcessPoolExecutor(jobs, mp_context=multiprocessing.get_context("spawn"))
+
+    def wants(self, point):
+        return matches(point, self.selection)
+
+    def _collect(self, futures):
+        for future in futures:
+            try:
+                future.result()
+                self.drawn += 1
+            except Exception as err:  # a film that fails must not take the sweep with it
+                self.failed.append(repr(err))
+
+    def _queue(self, *args, **kwargs):
+        from kolmogorov_figures import animate_run
+
+        while len(self.pending) >= self.ahead:
+            done, self.pending = concurrent.futures.wait(self.pending, return_when=concurrent.futures.FIRST_COMPLETED)
+            self._collect(done)
+        self.pending.add(self.pool.submit(animate_run, *args, **kwargs))
+
+    def draw(self, controller, starts, lanes):
+        """Queue the films of a trained batch.
+
+        `lanes` is [(row of `starts`, cut, point, uncontrolled D, (throttle D,
+        amplitude))], each lane at its longest duration and cut with its
+        snapshots kept.
+        """
+        chosen = [lane for lane in lanes if self.wants(lane[2])]
+        if not chosen:
+            return
+        t0 = time.time()
+        flow = controller.flow
+        # all the drawing reads of the flow, and unlike the flow it pickles
+        light = types.SimpleNamespace(dt=flow.dt, modes=flow.modes)
+
+        def count(lane):
+            return int(lane[1].steps[0]) // self.every
+
+        for frames_in in sorted({count(lane) for lane in chosen}):
+            same = [lane for lane in chosen if count(lane) == frames_in]
+            # lanes of one start share its uncontrolled run
+            row_of = {}
+            for lane in same:
+                row_of.setdefault(lane[2]["seed"], lane[0])
+            seeds = sorted(row_of)
+            for lo in range(0, len(seeds), FRAME_STARTS):
+                part = seeds[lo : lo + FRAME_STARTS]
+                # padded to a full call, so the last few starts do not compile their own
+                rows = [row_of[s] for s in part] + [row_of[part[-1]]] * (FRAME_STARTS - len(part))
+                free = uncontrolled_frames(flow, starts[np.array(rows)], self.every, frames_in).astype(np.float16)
+                for row, cut, point, lane_U, throttle in (lane for lane in same if lane[2]["seed"] in part):
+                    frames = controlled_frames(controller, cut, self.every)[: frames_in + 1].astype(np.float16)
+                    self._queue(light, cut._replace(snaps=None, snap_windows=None, end=None), point, lane_U, frames,
+                                free[part.index(point["seed"])], self.every, throttle=throttle, fps=self.fps,
+                                out_dir=self.directory, name_keys=self.name_keys, verbose=False)
+        finished = {future for future in self.pending if future.done()}
+        self.pending -= finished
+        self._collect(finished)
+        print(f"  {len(chosen)} lane film(s) queued in {time.time() - t0:.0f}s; {self.drawn} drawn so far", flush=True)
+
+    def finish(self):
+        t0 = time.time()
+        waiting = len(self.pending)
+        self._collect(concurrent.futures.wait(self.pending).done)
+        self.pending = set()
+        self.pool.shutdown()
+        if self._platforms is None:
+            os.environ.pop("JAX_PLATFORMS", None)
+        else:
+            os.environ["JAX_PLATFORMS"] = self._platforms
+        print(f"{self.drawn} lane film(s) in {self.directory}"
+              + (f" (waited {time.time() - t0:.0f}s for the last {waiting})" if waiting else ""), flush=True)
+        if self.failed:
+            print(f"{len(self.failed)} film(s) FAILED to draw; the first: {self.failed[0]}", flush=True)
+
+
+def train_group(shape, lanes, args, lane_dir=None, name_keys=None, films=None):
+    """Train one group, a batch of lanes at a time: yields each batch's csv rows as it finishes.
+
+    With `lane_dir`, every lane's summary is saved there too (save_lane_run);
+    with `films`, the lanes it wants are queued to be drawn.
+    """
     values = dict(zip(KSHAPING, shape))
     dtype = jnp.float64 if args.fp64 else jnp.float32
     flow = Kolmogorov(re=values["re"], modes=values["modes"], dtype=dtype)
@@ -104,49 +277,66 @@ def train_group(shape, lanes, args):
                       chunk=None if args.chunk == 0 else args.chunk, obs=values["obs"])
     keys = list(lanes)
     lane_vals = [dict(zip(KBATCHABLE, k)) for k in keys]
-    longest = max(p["duration"] for pts in lanes.values() for p in pts)
-    rows = []
+    farthest = max(p["duration"] for pts in lanes.values() for p in pts)
 
     for lo in range(0, len(keys), args.batch):
         chunk = lane_vals[lo : lo + args.batch]
+        rows = []
         seeds = [v["seed"] for v in chunk]
         s0 = jnp.asarray(starts["omega_hat"][seeds], flow.cdtype)
         # each lane's first law drawn from its own seed, as run_kolmogorov.py draws it
         inits = [init_params(jax.random.PRNGKey(s), 1, flow.num_modes, ctrl.obs_dim, dtype=flow.dtype) for s in seeds]
         init = {k: jnp.concatenate([i[k] for i in inits]) for k in ("W", "b")}
+        # a film replays every window from the state it started in, so a batch with one keeps them all
+        filmed = films is not None and any(films.wants(longest(lanes[k])) for k in keys[lo : lo + args.batch])
         t0 = time.time()
         run = train_receding_horizon(
-            ctrl, s0, duration=longest,
+            ctrl, s0, duration=farthest,
             learning_rate=[v["learning_rate"] for v in chunk],
             effort_weight=[v["effort_weight"] for v in chunk],
             threshold=[v["threshold"] for v in chunk],
             softness=[v["softness"] for v in chunk],
-            init=init, verbose=args.verbose,
+            init=init, snap_every=1 if filmed else None, verbose=args.verbose,
         )
-        print(f"  {len(chunk)} lane(s) to {longest:g} T_L in {time.time() - t0:.0f}s", flush=True)
+        print(f"  {len(chunk)} lane(s) to {farthest:g} T_L in {time.time() - t0:.0f}s", flush=True)
         U = ctrl.uncontrolled(s0, int(run.steps.max()))
 
         # every (lane, duration) cut, then one batched throttle run per duration
-        cuts = []
+        cuts, saved = [], []
         for i, v in enumerate(chunk):
             lane = run.lane(i)
             for point in lanes[keys[lo + i]]:
                 steps = duration_steps(point["duration"], ctrl.window, ctrl.seg)
                 cut = lane.cut(steps)
+                if point is not longest(lanes[keys[lo + i]]):
+                    # only the film needs the states, and it is of the longest
+                    cut = cut._replace(snaps=None, snap_windows=None)
                 m = lane_metrics(cut.D[:, 0], cut.a[:-1, 0], v["threshold"], flow.dt, U[: steps + 1, i])
                 m["dead"] = int(cut.dead[0])
-                cuts.append((i, steps, point, m))
+                cuts.append((i, steps, point, m, cut))
 
         for steps in sorted({c[1] for c in cuts}):
             group = [c for c in cuts if c[1] == steps]
             amps = [throttle_amplitude(c[3]["mean_a2"]) for c in group]
             T = constant_throttle_D(flow4, s0[np.array([c[0] for c in group])], amps, steps)
-            for j, (i, _, point, m) in enumerate(group):
+            for j, (i, _, point, m, cut) in enumerate(group):
                 t = lane_metrics(T[:, j], np.zeros((steps, 1)), point["threshold"], flow.dt)
                 m.update({"throttle_amplitude": amps[j], "throttle_success": t["success"],
                           "throttle_burst_rate": t["burst_rate"], "throttle_mean_D": t["mean_D"]})
                 rows.append({**point, **m})
-    return rows
+                # one summary and one film a lane, at its longest duration: the others are its start
+                if (lane_dir or filmed) and point is longest(lanes[keys[lo + i]]):
+                    saved.append((i, cut, point, m, U[: steps + 1, i], T[:, j], amps[j]))
+
+        if lane_dir and saved:
+            t0 = time.time()
+            for _, cut, point, m, lane_U, lane_T, amp in saved:
+                save_lane_run(lane_dir, name_keys, flow, cut, point, m, lane_U, lane_T, amp)
+            print(f"  {len(saved)} lane summaries in {lane_dir} in {time.time() - t0:.0f}s", flush=True)
+        yield rows
+        # once the rows are out and in the csv: queuing can wait on films still being drawn
+        if filmed:
+            films.draw(ctrl, s0, [(i, cut, point, lane_U, (lane_T, amp)) for i, cut, point, _, lane_U, lane_T, amp in saved])
 
 
 def write_csv(path, rows):
@@ -198,6 +388,16 @@ def main(argv=None):
                         help="steps per checkpointed chunk; 0 for none (default: %(default)s)")
     parser.add_argument("-b", "--batch", type=int, default=128, help="most lanes in one batch (default: %(default)s)")
     parser.add_argument("-np", "--no_plot", action="store_true", help="skip the figures")
+    parser.add_argument("-nl", "--no_lane_runs", action="store_true",
+                        help="skip lane_runs/: each lane's summary figure, json and npz")
+    parser.add_argument("-anim", "--animate", nargs="*", default=None, metavar="NAME=SPEC",
+                        help="film lanes into lane_runs/: every lane, or with NAME=SPEC (as -sw) those whose "
+                             "parameters are among every one given, e.g. -anim lam=1,3,10 seed=0:7:1")
+    parser.add_argument("-fe", "--frame_every", type=int, default=10,
+                        help="steps between a film's frames; must divide the stride (default: %(default)s)")
+    parser.add_argument("-fps", "--fps", type=int, default=30, help="a film's frames a second (default: %(default)s)")
+    parser.add_argument("-j", "--jobs", type=int, default=max(1, min(6, (os.cpu_count() or 2) - 2)),
+                        help="processes drawing films (default: %(default)s)")
     parser.add_argument("-sc", "--replot", metavar="CSV", help="replot a finished sweep's csv and exit")
     parser.add_argument("--fp64", action="store_true", help="train in float64 (default: float32)")
     parser.add_argument("--dry-run", "--dry_run", dest="dry_run", action="store_true",
@@ -220,10 +420,22 @@ def main(argv=None):
     grid = build_grid(axes, base)
     groups = group_grid(grid)
 
+    selection = None if args.animate is None else dict(parse_axis(s) for s in args.animate)
+    filmed = 0
     print(f"{len(grid)} grid point(s) in {len(groups)} group(s):")
     for shape, lanes in groups.items():
         desc = ", ".join(f"{KBY_NAME[n].key}={KBY_NAME[n].show(v)}" for n, v in zip(KSHAPING, shape))
-        print(f"  [{desc}]  {len(lanes)} lane(s), to {max(p['duration'] for ps in lanes.values() for p in ps):g} T_L")
+        films_here = 0 if selection is None else sum(matches(longest(ps), selection) for ps in lanes.values())
+        filmed += films_here
+        print(f"  [{desc}]  {len(lanes)} lane(s), to {max(p['duration'] for ps in lanes.values() for p in ps):g} T_L"
+              + (f", {films_here} filmed" if selection is not None else ""))
+        stride = dict(zip(KSHAPING, shape))["stride"]
+        if films_here and (args.frame_every < 1 or stride % args.frame_every):
+            raise SystemExit(f"-fe {args.frame_every} must divide the stride ({stride}): "
+                             "the frames inside a window are played back a whole number to the stride")
+    if selection is not None and not filmed:
+        raise SystemExit("-anim " + " ".join(args.animate) + " matches no lane of this grid "
+                         "(a lane is matched at its longest duration)")
     if args.dry_run:
         return
 
@@ -239,11 +451,21 @@ def main(argv=None):
     t0 = time.time()
     rows = []
     path = os.path.join(out, "success.csv")
+    # a lane's files are named by what the sweep varied, as sweep.py names its figures
+    name_keys = [n for n in axes if len(axes[n]) > 1] or list(axes)
+    lane_dir = None if args.no_lane_runs else os.path.join(out, "lane_runs")
+    films = None
+    if selection is not None:
+        films = Films(selection, args.frame_every, args.fps, max(1, args.jobs), os.path.join(out, "lane_runs"), name_keys)
     for g, (shape, lanes) in enumerate(groups.items(), start=1):
-        rows.extend(train_group(shape, lanes, args))
-        # after every group, so a long sweep that dies keeps what it finished
-        write_csv(path, rows)
-        print(f"group {g}/{len(groups)} done at {time.time() - t0:.0f}s; {len(rows)} rows in {path}", flush=True)
+        for batch_rows in train_group(shape, lanes, args, lane_dir, name_keys, films):
+            rows.extend(batch_rows)
+            # after every batch, so a long sweep that dies keeps what it finished
+            write_csv(path, rows)
+            print(f"  {len(rows)}/{len(grid)} rows in {path} at {time.time() - t0:.0f}s", flush=True)
+        print(f"group {g}/{len(groups)} done at {time.time() - t0:.0f}s", flush=True)
+    if films:
+        films.finish()
     runtime = time.time() - t0
     with open(os.path.join(out, "manifest.json"), "w") as f:
         json.dump({
@@ -255,6 +477,9 @@ def main(argv=None):
             "batch": args.batch,
             "fp64": args.fp64,
             "chunk": args.chunk,
+            "films": None if films is None else {
+                "selection": {k: [list(v) if isinstance(v, tuple) else v for v in vals] for k, vals in selection.items()},
+                "frame_every": args.frame_every, "fps": args.fps, "drawn": films.drawn, "failed": len(films.failed)},
             "runtime_s": runtime,
             "git_sha": git_sha(),
             "finished": datetime.now(timezone.utc).isoformat(),

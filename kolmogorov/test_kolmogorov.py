@@ -424,6 +424,52 @@ def test_bad_seeds_and_missing_statistics_are_refused():
         raise AssertionError("a starts file without observation statistics should have been refused")
 
 
+def test_animation_frames_are_the_run():
+    """The frames an animation shows, replayed window by window, are the states the run went through."""
+    from kolmogorov_training import controlled_frames, uncontrolled_frames
+
+    flow, c, starts, params = _setup(batch=1, stride=10)
+    run = _run(c, starts, params, 3 * TINY, snap_every=1)
+    lane = run.lane(0)
+    steps = int(lane.steps[0])
+    assert steps == 60 and len(lane.snaps) == 6
+
+    every = 5
+    at = np.arange(steps // every + 1) * every
+    frames = controlled_frames(c, lane, every)
+    assert frames.shape == (len(at), flow.n, flow.n)
+    # D = ν⟨ω²⟩ of each frame is the D the run recorded at that step
+    assert _close(flow.nu * (frames**2).mean((1, 2)), lane.D[at, 0], 1e-9)
+    # and a window's last frame is the state the next window started from
+    for k in range(1, len(lane.snaps)):
+        assert _close(frames[k * c.stride // every], flow.vorticity(jnp.asarray(lane.snaps[k, 0])), 1e-9), k
+
+    free = uncontrolled_frames(flow, starts, every, steps // every)[0]
+    assert _close(flow.nu * (free**2).mean((1, 2)), c.uncontrolled(starts, steps)[at, 0], 1e-9)
+
+    # frames that don't divide the stride, or a run that didn't keep every window, are refused
+    for bad_lane, bad_every in ((lane, 3), (_run(c, starts, params, 3 * TINY, snap_every=2).lane(0), every)):
+        try:
+            controlled_frames(c, bad_lane, bad_every)
+        except ValueError:
+            continue
+        raise AssertionError("frames the run cannot supply should have been refused")
+
+
+def test_a_film_selection_takes_the_lanes_it_names():
+    from sweep_kolmogorov import longest, matches, parse_axis
+
+    points = [{"seed": 3, "effort_weight": 0.3, "modes": (4, 5, 6, 7), "duration": d} for d in (2.0, 8.0, 4.0)]
+    assert longest(points)["duration"] == 8.0
+
+    point = longest(points)
+    assert matches(point, {})  # -anim alone: every lane
+    assert matches(point, dict([parse_axis("lam=0.1:0.5:0.1"), parse_axis("seed=0:7:1")]))  # 0.3 off a range
+    assert matches(point, dict([parse_axis("modes=567,4567")]))
+    assert not matches(point, dict([parse_axis("lam=0.3"), parse_axis("seed=4")]))  # every name must take it
+    assert not matches(point, dict([parse_axis("T=4")]))  # a lane is matched at its longest duration
+
+
 if __name__ == "__main__":
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
 
