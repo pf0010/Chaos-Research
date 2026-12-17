@@ -743,6 +743,213 @@ def test_task_parameters_name_and_default_themselves():
         raise AssertionError(f"{bad} should have been refused")
 
 
+# -- mixing a drop of dye --------------------------------------------------------
+
+
+def _dyed(batch=1, stride=5, objective="min", **kw):
+    from kolmogorov import make_flow
+
+    flow = make_flow("mix", dtype=F64)
+    c = Controller(flow, window=TINY, stride=stride, iters=2, chunk=10, measure="mix", objective=objective, **kw)
+    starts = flow.prepare(load_starts()["omega_hat"][:batch])
+    params = init_params(jax.random.PRNGKey(0), batch, flow.num_modes, c.obs_dim, scale=0.3, dtype=F64)
+    return flow, c, starts, params
+
+
+def test_the_dye_leaves_the_flow_as_it_was():
+    from kolmogorov import DyedKolmogorov, make_flow
+
+    plain = Kolmogorov(dtype=F64)
+    flow = make_flow("mix", dtype=F64)
+    assert isinstance(flow, DyedKolmogorov) and type(make_flow("peak", dtype=F64)) is Kolmogorov
+    omega = jnp.asarray(load_starts()["omega_hat"][2])
+    state = flow.prepare(omega, (0.3, 0.7))
+    assert state.shape == (2, *omega.shape) and np.array_equal(state[0], omega)
+    batch = flow.prepare(load_starts()["omega_hat"][:3])
+    assert batch.shape == (3, 2, *omega.shape) and np.array_equal(batch[1], flow.prepare(load_starts()["omega_hat"][1]))
+    assert np.array_equal(plain.prepare(omega), omega)
+
+    # the drop is 1 at its centre and σ = drop_radius·2π wide, wherever it is put
+    c = np.asarray(flow.dye(state))
+    i, j = np.unravel_index(c.argmax(), c.shape)
+    assert (i, j) == (round(0.3 * flow.n), round(0.7 * flow.n)) and abs(c.max() - 1) < 0.02
+    sigma = 2 * np.pi * flow.drop_radius
+    assert abs(c.mean() - sigma**2 / (2 * np.pi)) < 1e-6
+
+    a = jnp.asarray([0.3, -0.2, 0.1, 0.4])
+    dyed, bare = state, omega
+    for _ in range(20):
+        dyed, bare = jax.jit(flow.step)(dyed, a), jax.jit(plain.step)(bare, a)
+    # nothing in the vorticity equation reads the dye
+    assert _rel(dyed[0], bare) < 1e-13
+    assert _close(flow.dissipation(dyed), plain.dissipation(bare), 1e-13)
+    assert _close(flow.obs_fn("speed")(dyed), plain.probe_speed(bare), 1e-12)
+    for measure in ("D", "peak", "point"):
+        assert _close(flow.measure_fn(measure)(dyed), plain.measure_fn(measure)(bare), 1e-12), measure
+    assert _close(flow.vorticity(dyed), plain.vorticity(bare), 1e-12)
+    # the flow moves the dye about and diffusion spreads it: neither makes or loses any
+    assert abs(complex(dyed[1][0, 0]) - complex(state[1][0, 0])) < 1e-12 * abs(complex(state[1][0, 0]))
+    assert not np.allclose(np.asarray(dyed[1]), np.asarray(state[1]), rtol=1e-3)
+    moved = np.asarray(flow.dye(dyed))
+    assert moved.min() > -1e-3 and moved.max() < 1  # and it stays a concentration
+
+
+def test_the_dye_is_carried_by_the_flow_and_diffuses():
+    from kolmogorov import DyedKolmogorov
+
+    flow = DyedKolmogorov(dtype=F64)
+    bare = flow.bare
+    lam = bare.laminar_state()  # u = (1/νk²) sin(ky) along x, steady
+    x, y = np.asarray(bare.x), np.asarray(bare.y)
+    speed = 1 / (flow.nu * FORCING_K**2)
+
+    # a dye that varies along x is carried along x: −u ∂c/∂x, with c = cos x, is u sin x
+    state = jnp.stack([lam, jnp.asarray(np.fft.rfft2(np.cos(x)))])
+    advection = np.fft.irfft2(np.asarray(flow.dye_equation.nonlinear_terms(state)[1]), s=(flow.n, flow.n))
+    assert np.abs(advection - speed * np.sin(FORCING_K * y) * np.sin(x)).max() < 1e-12 * speed
+
+    # carrying the dye about changes neither how much there is nor its variance
+    turbulent = flow.prepare(load_starts()["omega_hat"][1])
+    carried = flow.dye_equation.nonlinear_terms(turbulent)[1]
+    assert abs(complex(carried[0, 0])) < 1e-12 * float(jnp.abs(carried).max())
+    assert abs(float(bare.inner(turbulent[1], carried))) < 1e-13 * float(bare.mean_square(carried)) ** 0.5
+
+    # one that varies only across the stream is not carried at all, and decays as e^{−κ m² t}
+    for schmidt in (1.0, 4.0):
+        flow = DyedKolmogorov(dtype=F64, schmidt=schmidt)
+        m, steps = 3, 50
+        start = jnp.stack([lam, jnp.asarray(np.fft.rfft2(np.cos(m * y)))])
+        end = jax.jit(lambda s: flow.rollout(s, steps))(start)
+        decay = np.exp(-flow.kappa * m**2 * steps * flow.dt)
+        assert abs(flow.kappa - flow.nu / schmidt) < 1e-15
+        assert _rel(end[1], decay * start[1]) < 1e-7, schmidt
+        assert _close(flow.dye_variance(end), 0.5 * decay**2, 1e-7)
+
+
+def test_the_mix_measure_falls_as_the_dye_goes_to_finer_scales():
+    from kolmogorov import make_flow
+
+    flow = make_flow("mix", dtype=F64)
+    y = np.asarray(flow.bare.y)
+    omega = jnp.asarray(load_starts()["omega_hat"][0])
+    state = flow.prepare(omega)
+    q = flow.measure_fn("mix")
+    assert abs(float(q(state))) < 1e-12 and abs(float(flow.mix_norm(state)) - 1) < 1e-12
+
+    # the H⁻¹ norm of cos(m y) is 1/(√2 m): the same variance counts for less the finer it is
+    for m in (1, 2, 8):
+        stripes = jnp.asarray(np.fft.rfft2(np.cos(m * y)))
+        assert abs(float(flow.mix_norm2(stripes)) - 0.5 / m**2) < 1e-14
+        assert _close(flow.dye_variance(jnp.stack([omega, stripes])), 0.5, 1e-13)
+    fine, coarse = (jnp.stack([omega, jnp.asarray(np.fft.rfft2(np.cos(m * y)))]) for m in (8, 2))
+    assert abs(float(q(coarse) - q(fine)) - np.log10(4)) < 1e-12
+
+    # the mean is not unmixedness, and a uniform dye has a floor and a zero gradient, not −inf and nan
+    uniform = jnp.stack([omega, jnp.zeros_like(omega).at[0, 0].set(5.0)])
+    assert np.isfinite(float(q(uniform))) and float(q(uniform)) < -100
+    assert np.isfinite(np.asarray(jax.grad(lambda s: q(s).real, holomorphic=False)(uniform))).all()
+
+    # stirred for a while the drop is less far from mixed, and the measure reads the logarithm of how far
+    later = jax.jit(lambda s: flow.rollout(s, 200))(state)
+    assert -1 < float(q(later)) < -0.02 and _close(q(later), np.log10(float(flow.mix_norm(later))), 1e-12)
+
+    try:
+        Kolmogorov(dtype=F64).measure_fn("mix")
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("a flow with no dye should have refused the mix measure")
+
+
+def test_min_is_max_reversed_and_the_mix_gradient_is_right():
+    _, low, starts, params = _task("D", "min")
+    _, high, _, _ = _task("D", "max")
+    p = _lane(params, 0)
+    args = (starts[0], 0.0, *TASK_KNOBS["D"])
+    (ll, _), gl = jax.jit(low.window_grad)(p, *args)
+    (lh, _), gh = jax.jit(high.window_grad)(p, *args)
+    assert abs(float(ll + lh)) < 1e-13 and np.abs(_flat(gl) + _flat(gh)).max() < 1e-10 * np.abs(_flat(gl)).max()
+
+    # the gradient through the dye: with no effort penalty it is the task's alone
+    for lam in (0.0, 0.1):
+        _, c, starts, params = _dyed()
+        p = _lane(params, 0)
+        args = (starts[0], lam, -0.005, 0.01)
+        (_, (task, _)), g = jax.jit(c.window_grad)(p, *args)
+        assert abs(float(task)) > 0 and np.abs(_flat(g)).max() > 0
+
+        key = jax.random.PRNGKey(7)
+        d = {"W": jax.random.normal(key, p["W"].shape, F64),
+             "b": jax.random.normal(jax.random.split(key)[0], p["b"].shape, F64)}
+        eps = 1e-5
+        loss = jax.jit(lambda q: c.window_loss(q, *args)[0])
+        fd = float((loss({k: p[k] + eps * d[k] for k in p}) - loss({k: p[k] - eps * d[k] for k in p})) / (2 * eps))
+        ad = float(jnp.sum(g["W"] * d["W"]) + jnp.sum(g["b"] * d["b"]))
+        assert abs(fd - ad) < 1e-6 * max(abs(ad), 1e-8), (lam, fd, ad)
+
+
+def test_a_mixing_run_carries_the_dye_and_films_it():
+    from kolmogorov import make_flow
+    from kolmogorov_training import constant_throttle, controlled_frames, uncontrolled_frames
+
+    flow, c, starts, params = _dyed(stride=10)
+    run = train_receding_horizon(c, starts, duration=3 * TINY, learning_rate=0.01, effort_weight=0.1,
+                                 threshold=-0.005, softness=0.01, init=params, snap_every=1)
+    lane = run.lane(0)
+    steps = int(lane.steps[0])
+    assert run.snaps.shape == (6, 1, 2, flow.n, flow.n // 2 + 1) and run.end.shape == starts.shape
+    assert run.q[0, 0] == 0 and (np.diff(run.q[:, 0]) < 0).all()  # from the drop, and only ever more mixed
+    assert _close(run.D[0, 0], flow.dissipation(starts[0]))
+
+    every = 5
+    at = np.arange(steps // every + 1) * every
+    frames = controlled_frames(c, lane, every)
+    free = uncontrolled_frames(flow, starts, every, steps // every)[0]
+    amount = float(flow.dye(starts[0]).mean())
+    # the pictures are of the dye: as much of it in every frame as the drop held, and not the vorticity
+    for film in (frames, free):
+        assert film.shape == (len(at), flow.n, flow.n) and _close(film.mean((1, 2)), amount, 1e-10)
+    assert _close(frames[0], flow.dye(starts[0]), 1e-12) and np.array_equal(frames[0], free[0])
+    for k in range(1, len(lane.snaps)):
+        assert _close(frames[k * c.stride // every], flow.dye(jnp.asarray(lane.snaps[k, 0])), 1e-9), k
+
+    # the baselines run the dye too: no throttle is no control, and more forcing mixes it faster
+    D, q = c.free_series(starts, 2 * steps)
+    f4 = make_flow("mix", modes=(4,), dtype=F64)
+    Dt, qt = constant_throttle(f4, starts, [0.0], 2 * steps, "mix")
+    assert _close(Dt, D, 1e-12) and _close(qt, q, 1e-12)
+    _, stirred = constant_throttle(f4, starts, [2.0], 2 * steps, "mix")
+    assert stirred[-1, 0] < q[-1, 0]
+
+
+def test_the_mixing_task_scores_and_names_itself():
+    from kolmogorov_training import (kdefaults, krelevant, kstem, measure_defaults, measure_label, reach_time,
+                                     series_metrics, success_label, throttle_sign)
+
+    D = np.array([[0.0], [0.1], [0.3], [0.19], [0.21], [0.5]])
+    assert success(D, 0.2, objective="min").tolist() == success(D, 0.2).tolist() == [0.4]
+    # how long until the series is first where the objective wants it, the start not counted
+    step = 0.01 / 8
+    assert _close(reach_time(D, 0.2, 0.01), step) and _close(reach_time(D, 0.2, 0.01, "max"), 2 * step)
+    assert _close(reach_time(D, 0.2, 0.01, "hold", 0.02), 3 * step)
+    assert np.isnan(reach_time(D, -1.0, 0.01, "min")).all()
+    blown = np.where(np.arange(6)[:, None] > 1, np.nan, D)
+    assert np.isnan(reach_time(blown, 0.2, 0.01, "above")).all()
+    m = series_metrics(D, 0.2, 0.01, objective="min")
+    assert _close(m["reach"], step) and m["final_q"] == 0.5
+
+    # more forcing raises a measure of the vorticity and lowers the dye's
+    assert throttle_sign("min") == -1 and throttle_sign("min", measure="mix") == 1
+    assert throttle_sign("max", measure="mix") == -1 and throttle_sign("hold", -2.0, -1.0, "mix") == 1
+
+    assert measure_defaults("mix") == (-1.0, 0.1)
+    values = kdefaults()
+    values.update(measure="mix", objective="min", threshold=-1.0, softness=0.1)
+    stem = kstem(values, krelevant(values))
+    assert "pt0p500x0p500" in stem and "q-mix" in stem and "obj-min" in stem and "dth-1p000" in stem, stem
+    assert success_label(values) == "q < q*" and "mix-norm" in measure_label(values)
+
+
 if __name__ == "__main__":
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
 

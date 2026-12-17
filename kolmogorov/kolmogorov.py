@@ -88,12 +88,22 @@ FORCING_K = 4
 MODES = (4, 5, 6, 7)  # HydroGym's actuated wavenumbers, k1..k4
 ACTION_BOUND = 0.5  # HydroGym's ±0.5; reported against, never clipped to
 OBS_SIZE = 8  # 8×8 probes, HydroGym's
-MEASURES = ("D", "peak", "point")  # what a controller's objective can be about
+MEASURES = ("D", "peak", "point", "mix")  # what a controller's objective can be about
 # Sharpness of the smooth maximum of |ω|, per unit of vorticity. At 2 it is 0.6
 # under max|ω| on the saved starts (1.1 at worst) with the weight on ~25 grid
 # points, a vortex core's worth; at 1 it is 2.1 under, at 8 the weight is on 4.
 PEAK_BETA = 2.0
 POINT = (0.5, 0.5)  # where `point` reads ω, as fractions of the domain
+# The dye of the "mix" measure (DyedKolmogorov): a Gaussian drop of this standard
+# deviation, as a fraction of the domain's width, with diffusivity ν/DYE_SCHMIDT.
+# At 0.1 the standard deviation is 6 grid points on 64², the drop is one forcing
+# wavelength across at half its height and holds 6% of the domain, and its
+# spectrum at the de-aliasing cutoff is 1e-7 of its peak. Half that is as well
+# resolved (3e-10); at a quarter the cutoff clips it (4e-3). A Schmidt number
+# of 1 keeps the dye's finest filaments the size of the flow's own: a less
+# diffusive dye draws them finer than 64² holds.
+DROP_RADIUS = 0.1
+DYE_SCHMIDT = 1.0
 
 # Measured 2026-11-22 by kolmogorov_measure.py (plots/kolmogorov/*.json), Re 40,
 # 64², fixed numerics. DT: stable to 0.0625 (1 of 16 lanes blew up there, all
@@ -353,6 +363,15 @@ class Kolmogorov:
     def vorticity(self, omega_hat):
         return jnp.fft.irfft2(omega_hat, s=(self.n, self.n))
 
+    # what a film of this flow shows, and what a run starts from: ω and the
+    # saved ω̂ here, the dye and ω̂ with a drop of it in DyedKolmogorov
+    picture = vorticity
+    picture_kind = "vorticity"
+
+    def prepare(self, omega_hat, point=POINT):
+        """The state a run starts in, from a saved ω̂ (or a batch of them)."""
+        return jnp.asarray(omega_hat, self.cdtype)
+
     def peak_vorticity(self, omega_hat):
         """A smooth maximum of |ω| over the grid: Σ p·|ω| with p = softmax(β|ω|).
 
@@ -389,6 +408,8 @@ class Kolmogorov:
         if kind == "point":
             basis = self.point_basis(point)
             return lambda omega_hat: self.point_vorticity(omega_hat, basis)
+        if kind == "mix":
+            raise SystemExit("the mix measure is of a dye, which this flow does not carry: build it with make_flow")
         raise SystemExit(f"unknown measure {kind!r}; known: {', '.join(MEASURES)}")
 
     def probes(self, omega_hat):
@@ -445,6 +466,189 @@ class Kolmogorov:
         k = FORCING_K
         omega = -(1.0 / (self.nu * k)) * jnp.cos(k * self.y)
         return jnp.fft.rfft2(omega.astype(self.dtype)).astype(self.cdtype)
+
+
+class _DyeEquation:
+    """ω̂ and the dye ĉ as one state, stacked (2, n, n//2+1), for HydroGym's RK4_CN.
+
+    Row 0 is the vorticity equation itself, called as it stands, so ω̂ goes
+    where it would go with no dye. Row 1 is ∂c/∂t = −u·∇c + κ∇²c with u from
+    row 0 at the same stage: advection explicit and de-aliased as ω's is,
+    diffusion Crank-Nicolson. The dye is passive: nothing in row 0 reads it.
+    """
+
+    def __init__(self, base, kappa):
+        self.base = base
+        self.kappa = float(kappa)
+
+    def nonlinear_terms(self, state, control_field=None):
+        base = self.base
+        omega_hat, c_hat = state[0], state[1]
+        kx, ky = base.kx, base.ky
+
+        # the velocity, by the lines base.nonlinear_terms has it from
+        double_derivative = (2 * jnp.pi * 1j) ** 2 * (abs(kx) ** 2 + abs(ky) ** 2)
+        double_derivative = double_derivative.at[0, 0].set(1)
+        psi_hat = -1 * omega_hat / double_derivative
+        u = jnp.fft.irfftn((2 * jnp.pi * 1j) * ky * psi_hat)
+        v = jnp.fft.irfftn((-1 * 2 * jnp.pi * 1j) * kx * psi_hat)
+
+        grad_x = jnp.fft.irfftn(2j * jnp.pi * kx * c_hat)
+        grad_y = jnp.fft.irfftn(2j * jnp.pi * ky * c_hat)
+        advection_hat = jnp.fft.rfftn(-(grad_x * u + grad_y * v))
+        if base.fix_dealias:
+            advection_hat = advection_hat * base.mask
+
+        return jnp.stack([base.nonlinear_terms(omega_hat, control_field), advection_hat])
+
+    def linear_terms(self, state):
+        base = self.base
+        diffusion = self.kappa * (2j * jnp.pi) ** 2 * (base.kx**2 + base.ky**2) * state[1]
+        return jnp.stack([base.linear_terms(state[0]), diffusion])
+
+    def implicit_timestep(self, state, time_step):
+        base = self.base
+        double_derivative = (2j * jnp.pi) ** 2 * (base.kx**2 + base.ky**2)
+        c_hat = 1 / (1 - time_step * self.kappa * double_derivative) * state[1]
+        return jnp.stack([base.implicit_timestep(state[0], time_step), c_hat])
+
+
+class DyedKolmogorov:
+    """The flow carrying a passive dye: the state is (ω̂, ĉ) stacked, (2, n, n//2+1).
+
+    The dye c is 1 at the centre of a drop and 0 far from it to begin with
+    (`prepare`), is carried by the flow and diffuses at κ = ν/schmidt. It does
+    nothing to the flow, so ω̂ is the undyed flow's.
+
+    Not a Kolmogorov but a wrapper of one, `bare`: everything here takes the
+    stacked state, and everything a run asks of a flow is here under the name
+    Kolmogorov has it by -- `step` and `rollout`, `dissipation`, `vorticity`,
+    the observations, the measures, `prepare`, and `picture` (the dye, which
+    is what a film of a mixing run shows). Any other diagnostic is `bare`'s,
+    of `omega_hat(state)`.
+
+    The measure this flow adds is "mix": log₁₀ of the dye's mix-norm over
+    what the drop began with (`mix_norm`). The mix-norm is √(Σ_k≠0 |ĉ_k|²/k²),
+    the H⁻¹ norm of c less its mean. It weights the large scales, so it falls
+    as the drop is drawn into filaments whether or not diffusion has yet
+    blurred them; the variance, which stirring alone leaves where it was, is
+    `dye_variance`. The mix-norm is 1 at the start and 0 when the dye is
+    uniform, and falls by a steady factor a Lyapunov time once the drop is
+    spread, so the measure is its logarithm: 0 at the start, −1 when the dye
+    is mixed to a tenth, and a factor gained is worth the same early or late.
+    """
+
+    picture_kind = "dye"
+
+    def __init__(self, *args, schmidt=DYE_SCHMIDT, drop_radius=DROP_RADIUS, **kwargs):
+        self.bare = bare = Kolmogorov(*args, **kwargs)
+        self.re, self.n, self.dt, self.nu = bare.re, bare.n, bare.dt, bare.nu
+        self.modes, self.dtype, self.cdtype = bare.modes, bare.dtype, bare.cdtype
+        self.schmidt, self.drop_radius = float(schmidt), float(drop_radius)
+        self.kappa = self.nu / self.schmidt
+        self.dye_equation = _DyeEquation(bare.equation, self.kappa)
+        self.dye_integrator = hg_base.RungeKuttaCrankNicolson(
+            flow=bare.flow, dt=self.dt, save_n=1, equation=self.dye_equation
+        )
+
+    @property
+    def num_modes(self):
+        return len(self.modes)
+
+    def describe(self):
+        return f"{self.bare.describe()}, dye Sc {self.schmidt:g}, drop σ {self.drop_radius:g}·2π"
+
+    # -- the state ---------------------------------------------------------------
+
+    @staticmethod
+    def omega_hat(state):
+        return state[..., 0, :, :]
+
+    @staticmethod
+    def dye_hat(state):
+        return state[..., 1, :, :]
+
+    def drop(self, point=POINT):
+        """ĉ of the drop: exp(−d²/2σ²) about `point`, d the periodic distance, σ = drop_radius·2π."""
+        bare = self.bare
+        sigma = 2 * np.pi * self.drop_radius
+        x, y = np.asarray(bare.x, np.float64), np.asarray(bare.y, np.float64)
+        dx = np.abs(x - 2 * np.pi * float(point[0]))
+        dy = np.abs(y - 2 * np.pi * float(point[1]))
+        dx, dy = np.minimum(dx, 2 * np.pi - dx), np.minimum(dy, 2 * np.pi - dy)
+        c = np.exp(-(dx**2 + dy**2) / (2 * sigma**2))
+        # what the de-aliased advection can carry and no more
+        return jnp.asarray(np.fft.rfft2(c) * np.asarray(bare.equation.mask), self.cdtype)
+
+    def prepare(self, omega_hat, point=POINT):
+        """ω̂ (or a batch of them) with a drop of dye at `point`: the stacked state."""
+        omega_hat = jnp.asarray(omega_hat, self.cdtype)
+        drop = jnp.broadcast_to(self.drop(point), omega_hat.shape)
+        return jnp.stack([omega_hat, drop], axis=-3)
+
+    # -- dynamics ----------------------------------------------------------------
+
+    def step(self, state, action=None):
+        """One RK4_CN step of (ω̂, ĉ) with `action` held across its stages."""
+        if action is not None and self.modes:
+            action = jnp.asarray(action, self.dtype)
+        else:
+            action = None
+
+        return self.dye_integrator.RK4_CN(control_field=action)(state)
+
+    def rollout(self, state, steps, action=None):
+        """`steps` steps under a constant action; returns the final state."""
+
+        def body(state, _):
+            return self.step(state, action), None
+
+        final, _ = jax.lax.scan(body, state, None, length=steps)
+        return final
+
+    # -- what a run asks of a state ------------------------------------------------
+
+    def dissipation(self, state):
+        return self.bare.dissipation(state[0])
+
+    def vorticity(self, state):
+        return self.bare.vorticity(state[0])
+
+    def dye(self, state):
+        return jnp.fft.irfft2(state[1], s=(self.n, self.n))
+
+    picture = dye
+
+    def dye_variance(self, state):
+        """⟨(c − ⟨c⟩)²⟩: what diffusion alone brings down."""
+        return self.bare.mean_square(state[1].at[0, 0].set(0))
+
+    def mix_norm2(self, c_hat):
+        """Σ_k≠0 |ĉ_k|²/k² as a mean over the domain: the squared H⁻¹ norm of c less its mean."""
+        return jnp.sum(self.bare.weight * self.bare.inv_k2 * jnp.abs(c_hat) ** 2)
+
+    def mix_norm(self, state, point=POINT):
+        """The dye's mix-norm over that of the drop at `point`: 1 at the start, 0 when uniform."""
+        return jnp.sqrt(self.mix_norm2(state[1]) / self.mix_norm2(self.drop(point)))
+
+    def measure_fn(self, kind="D", point=POINT):
+        if kind == "mix":
+            start = self.mix_norm2(self.drop(point))
+            tiny = jnp.finfo(self.dtype).tiny
+
+            # floored as probe_speed is: a uniform dye reads the dtype's floor, not −inf
+            return lambda state: 0.5 * jnp.log10(jnp.maximum(self.mix_norm2(state[1]) / start, tiny))
+        of_omega = self.bare.measure_fn(kind, point)
+        return lambda state: of_omega(state[0])
+
+    def obs_fn(self, kind="speed"):
+        of_omega = self.bare.obs_fn(kind)
+        return lambda state: of_omega(state[0])
+
+
+def make_flow(measure="D", **kwargs):
+    """The flow a task about `measure` runs on: one carrying a dye for "mix", the plain one otherwise."""
+    return (DyedKolmogorov if measure == "mix" else Kolmogorov)(**kwargs)
 
 
 START_SETS = ("attractor", "preburst")

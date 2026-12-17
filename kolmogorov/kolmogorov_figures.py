@@ -3,9 +3,9 @@
     plot_run_summary         one run: D(t) against D* beside no control and the
                              constant throttle, the actions, the training loss,
                              and vorticity snapshots controlled and not
-    animate_run              one run as a film: the vorticity controlled beside
-                             uncontrolled, over D(t) and the actions with the
-                             time marked
+    animate_run              one run as a film: the vorticity (or, of a mixing
+                             run, the dye) controlled beside uncontrolled, over
+                             D(t) and the actions with the time marked
     plot_success_by_start    a bar per start (figures.py:1185's layout)
     plot_occupancy_histogram success over the starts against no control
                              (figures.py:1273's layout)
@@ -16,7 +16,8 @@ uncontrolled baseline is a column the sweep wrote, not something recomputed
 here with the Lorenz integrator.
 
 Every figure is of the run's own task: the series drawn against the threshold
-is the measure its objective is about (D, the peak |ω|, |ω| at a point), and
+is the measure its objective is about (D, the peak |ω|, |ω| at a point, the
+mix-norm of a dye), and
 success is the fraction of time on the side the objective wants. A run or a
 csv from before there was a choice reads as D kept below D*.
 """
@@ -34,6 +35,7 @@ from kolmogorov import ACTION_BOUND, LYAPUNOV_TIME, POINT, STARTS_DIR  # noqa: E
 from kolmogorov_training import (  # noqa: E402
     KBY_NAME,
     KPARAMS,
+    LOWERING,
     duration_steps,
     krelevant,
     kstem,
@@ -64,7 +66,7 @@ def _stem(values, name_keys):
 def _good(now, values):
     """Whether a value of the measure is where the run's objective wants it; a non-finite one never is."""
     objective, q_star = values.get("objective", "below"), values["threshold"]
-    if objective == "below":
+    if objective in LOWERING:
         return now < q_star
     if objective == "hold":
         return abs(now - q_star) < values["softness"]
@@ -94,6 +96,24 @@ def _mark_task(ax, values, t, event):
         ax.axvline(t[event], color="black", ls=":", lw=1.2, label=f"event, t = {t[event]:.2f} T_L")
 
 
+def _picture(values, fields):
+    """How a run's pictures are drawn: imshow's colours, what they are of, and its symbol.
+
+    ω on one symmetric scale for all of `fields`: not the largest value, which
+    in a lane that blew up would wash every other frame out. The dye of a
+    mixing run from 0 (blue) to 1 (red, the drop as it starts), on a scale
+    that gives the low end room: mixed, the dye is 0.06 everywhere.
+    """
+    if values.get("measure", "D") == "mix":
+        from matplotlib.colors import PowerNorm
+
+        return dict(cmap="RdBu_r", norm=PowerNorm(0.4, vmin=0.0, vmax=1.0)), "dye concentration c", "dye"
+    size = np.abs(np.concatenate([np.asarray(f).ravel() for f in fields]).astype(np.float32))
+    size = size[np.isfinite(size)]
+    vmax = float(np.percentile(size, 99.9)) if size.size else 1.0
+    return dict(cmap="RdBu_r", vmin=-vmax, vmax=vmax), "vorticity ω", "ω"
+
+
 def _mark_point(ax, values):
     """Where the "point" measure reads ω, on a vorticity panel."""
     if values.get("measure", "D") == "point":
@@ -120,7 +140,8 @@ def plot_run_summary(flow, lane, values, uncontrolled_D, throttle=None, snaps=No
     `throttle` is (D, amplitude) for the constant mode-4 action at the run's
     mean ‖a‖², or (D, amplitude, q) when the run's measure is not D, as
     `uncontrolled_q` is the uncontrolled run's.
-    `snaps` is ((times, controlled ω), (times, uncontrolled ω)) in physical space.
+    `snaps` is ((times, controlled ω), (times, uncontrolled ω)) in physical
+    space; of a mixing run they are the dye.
     """
     from kolmogorov_training import lane_metrics, success
 
@@ -196,19 +217,18 @@ def plot_run_summary(flow, lane, values, uncontrolled_D, throttle=None, snaps=No
 
     if n_snap:
         (tc, wc), (tu, wu) = snaps
-        vmax = float(np.nanmax(np.abs(np.concatenate([wc.ravel(), wu.ravel()]))))
+        colours, _, what = _picture(values, (wc, wu))
         for i in range(n_snap):
             for r, (times, fields, label) in enumerate(((tc, wc, "controlled"), (tu, wu, "no control"))):
                 ax = fig.add_subplot(gs[lead + r, i])
-                ax.imshow(fields[i].T, origin="lower", cmap="RdBu_r", vmin=-vmax, vmax=vmax,
-                          extent=(0, 2 * np.pi, 0, 2 * np.pi))
+                ax.imshow(fields[i].T, origin="lower", extent=(0, 2 * np.pi, 0, 2 * np.pi), **colours)
                 _mark_point(ax, values)
                 ax.set_xticks([])
                 ax.set_yticks([])
                 if r == 0:
                     ax.set_title(f"t = {times[i]:.2f} T_L", fontsize=9)
                 if i == 0:
-                    ax.set_ylabel(f"ω, {label}", fontsize=9)
+                    ax.set_ylabel(f"{what}, {label}", fontsize=9)
 
     # hung from its top edge, so a caption that wraps to another line grows away from the panels
     fig.text(0.5, -0.004, _caption(values), ha="center", va="top", fontsize=8, wrap=True)
@@ -223,8 +243,8 @@ def animate_run(flow, lane, values, uncontrolled_D, frames, uncontrolled_frames,
     The measure is D unless the run's task is about another, when `throttle`
     and `uncontrolled_q` carry its series as plot_run_summary takes them.
 
-    `frames` and `uncontrolled_frames` are ω in physical space every
-    `frame_every` steps from the start, (F, n, n) each. Written as an mp4 where
+    `frames` and `uncontrolled_frames` are ω in physical space (the dye, of
+    a mixing run) every `frame_every` steps from the start, (F, n, n) each. Written as an mp4 where
     ffmpeg is installed and as a gif where it is not; returns the path.
 
     Of `flow` only dt and modes are read, so a sweep drawing in other processes
@@ -241,11 +261,8 @@ def animate_run(flow, lane, values, uncontrolled_D, frames, uncontrolled_frames,
     count = min(len(frames), len(uncontrolled_frames), steps // frame_every + 1)
     at = np.arange(count) * frame_every  # the step each frame shows
 
-    # one colour scale for the whole film, so a burst reads as one. Not the
-    # largest value: a lane that blew up would wash every other frame out
-    both = np.abs(np.concatenate([frames[:count].ravel(), uncontrolled_frames[:count].ravel()]).astype(np.float32))
-    both = both[np.isfinite(both)]
-    vmax = float(np.percentile(both, 99.9)) if both.size else 1.0
+    # one colour scale for the whole film, so a burst reads as one
+    colours, colour_label, what = _picture(values, (frames[:count], uncontrolled_frames[:count]))
 
     fig = plt.figure(figsize=(11, 9.4), dpi=100, layout="constrained")
     fig.get_layout_engine().set(rect=(0, 0.045, 1, 0.955))  # the caption's strip along the bottom
@@ -254,12 +271,12 @@ def animate_run(flow, lane, values, uncontrolled_D, frames, uncontrolled_frames,
     panels = (("controlled", frames, q, SUCCEEDED_COLOR), ("no control", uncontrolled_frames, Uq, UNCONTROLLED_COLOR))
     for col, (label, fields, _, _) in enumerate(panels):
         ax = fig.add_subplot(gs[0, col])
-        image[label] = ax.imshow(np.asarray(fields[0].T, np.float32), origin="lower", cmap="RdBu_r", vmin=-vmax, vmax=vmax,
-                                 extent=(0, 2 * np.pi, 0, 2 * np.pi), interpolation="bilinear")
+        image[label] = ax.imshow(np.asarray(fields[0].T, np.float32), origin="lower",
+                                 extent=(0, 2 * np.pi, 0, 2 * np.pi), interpolation="bilinear", **colours)
         ax.set_xticks([])
         ax.set_yticks([])
         _mark_point(ax, values)
-    fig.colorbar(image["no control"], ax=[im.axes for im in image.values()], shrink=0.85, pad=0.02, label="vorticity ω")
+    fig.colorbar(image["no control"], ax=[im.axes for im in image.values()], shrink=0.85, pad=0.02, label=colour_label)
 
     ax_d = fig.add_subplot(gs[1, :])
     ax_d.plot(t, Uq, color=UNCONTROLLED_COLOR, lw=1, label="no control")
@@ -292,7 +309,7 @@ def animate_run(flow, lane, values, uncontrolled_D, frames, uncontrolled_frames,
             now = series[step]
             # red while the measure is where the objective does not want it (for the
             # default task, in a burst), or after the flow has blown up
-            image[label].axes.set_title(f"ω, {label}   ·   {symbol} = {now:.3f}", fontsize=10,
+            image[label].axes.set_title(f"{what}, {label}   ·   {symbol} = {now:.3f}", fontsize=10,
                                         color="black" if _good(now, values) else FAILED_COLOR)
             dot.set_data([t[step]], [now])
         for cursor in cursors:

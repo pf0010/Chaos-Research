@@ -9,6 +9,7 @@
     .venv/bin/python kolmogorov/sweep_kolmogorov.py ... -anim lam=1,3,10 seed=0:7:1     # of these lanes only
     .venv/bin/python kolmogorov/sweep_kolmogorov.py -sw seed=0:15:1 -sw lam=0.01,0.1,1 -obj max   # raise ⟨ω²⟩ instead
     .venv/bin/python kolmogorov/sweep_kolmogorov.py -sw seed=0:15:1 -sw obj=below,above -sw q=D,peak
+    .venv/bin/python kolmogorov/sweep_kolmogorov.py -sw seed=0:15:1 -sw lam=0.1,0.3,1 -q mix -obj min  # mix a drop of dye
 
 As sweep.py, with the Kolmogorov parameters (kolmogorov_training.KPARAMS):
 start (seed), λ, learning rate, q*, softness, event time and gradient clip (-gc)
@@ -27,12 +28,17 @@ and the same start's uncontrolled success and burst rate -- a manifest, and
 the success-by-start, occupancy-histogram and success-vs-λ figures.
 
 The task is run_kolmogorov.py's: -q is the measure it is about (D, peak,
-point) and -obj what is wanted of it (below, above, max, hold, event), and
-success, the burst rate and the mean_q / max_q / q_event columns are all of
-that measure against q* (-dth), for the run, for no control and for the
-throttle, which pushes the way the objective does. Left out, -dth and -soft
-follow each grid point's measure. An event time (-te) must fall inside every
-duration it is swept with.
+point, mix) and -obj what is wanted of it (below, above, max, min, hold,
+event), and success, the burst rate and the mean_q / max_q / final_q / reach /
+q_event columns are all of that measure against q* (-dth), for the run, for no
+control and for the throttle, which pushes the way the objective does. `reach`
+is the Lyapunov times until the measure was first where the objective wants
+it, nan if it never was. Left out, -dth and -soft follow each grid point's
+measure. An event time (-te) must fall inside every duration it is swept with.
+
+-q mix runs every lane with a drop of dye put in at -pt, and its measure is
+log₁₀ of how far the dye is from mixed (0 at the start, −1 at a tenth); its
+films show the dye in place of the vorticity.
 
 Each trained lane also gets its own summary in lane_runs/, as run_kolmogorov.py
 -s writes one: a figure of D(t) beside no control and the equal-effort throttle,
@@ -76,7 +82,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from kolmogorov import MEASURES, ROOT, Kolmogorov, check_seeds, load_starts
+from kolmogorov import MEASURES, ROOT, check_seeds, load_starts, make_flow
 from kolmogorov_training import (
     DEFAULT_CHUNK,
     KBATCHABLE,
@@ -290,9 +296,9 @@ def train_group(shape, lanes, args, lane_dir=None, name_keys=None, films=None):
     """
     values = dict(zip(KSHAPING, shape))
     dtype = jnp.float64 if args.fp64 else jnp.float32
-    flow = Kolmogorov(re=values["re"], modes=values["modes"], dtype=dtype)
+    flow = make_flow(values["measure"], re=values["re"], modes=values["modes"], dtype=dtype)
     # the throttle baseline: mode 4 alone, whatever the run actuates
-    flow4 = Kolmogorov(re=values["re"], modes=(4,), dtype=dtype)
+    flow4 = make_flow(values["measure"], re=values["re"], modes=(4,), dtype=dtype)
     starts = load_starts(values["re"], start_set=values["start_set"])
     ctrl = Controller(flow, window=values["lookahead"], stride=values["stride"], iters=values["iters"],
                       chunk=None if args.chunk == 0 else args.chunk, obs=values["obs"],
@@ -306,7 +312,7 @@ def train_group(shape, lanes, args, lane_dir=None, name_keys=None, films=None):
         chunk = lane_vals[lo : lo + args.batch]
         rows = []
         seeds = [v["seed"] for v in chunk]
-        s0 = jnp.asarray(starts["omega_hat"][seeds], flow.cdtype)
+        s0 = flow.prepare(starts["omega_hat"][seeds], values["point"])
         # each lane's first law drawn from its own seed, as run_kolmogorov.py draws it
         inits = [init_params(jax.random.PRNGKey(s), 1, flow.num_modes, ctrl.obs_dim, dtype=flow.dtype) for s in seeds]
         init = {k: jnp.concatenate([i[k] for i in inits]) for k in ("W", "b")}
@@ -345,7 +351,8 @@ def train_group(shape, lanes, args, lane_dir=None, name_keys=None, films=None):
             group = [c for c in cuts if c[1] == steps]
             # the baseline pushes the way the objective does: forcing down to lower q, up to raise it
             amps = [throttle_amplitude(c[3]["mean_a2"], throttle_sign(values["objective"], c[2]["threshold"],
-                                                                      c[3]["uncontrolled_mean_q"])) for c in group]
+                                                                      c[3]["uncontrolled_mean_q"], values["measure"]))
+                    for c in group]
             T, Tq = constant_throttle(flow4, s0[np.array([c[0] for c in group])], amps, steps,
                                       values["measure"], values["point"])
             for j, (i, _, point, m, cut, how) in enumerate(group):
@@ -407,7 +414,8 @@ def main(argv=None):
                              help=f"{p.label} [{kind}] (default: {' '.join(map(str, p.default))})")
         elif p.name == "point":
             run.add_argument(*flags, dest=p.name, type=float, nargs=2, default=list(p.default), metavar=("X", "Y"),
-                             help=f"{p.label}, for -q point [{kind}] (default: {' '.join(map(str, p.default))})")
+                             help=f"{p.label}, where -q point reads ω and -q mix puts its drop [{kind}] "
+                                  f"(default: {' '.join(map(str, p.default))})")
         elif p.name in ("start_set", "obs", "measure", "objective"):
             choices = {"start_set": ("attractor", "preburst"), "obs": ("speed", "uv", "modes"),
                        "measure": MEASURES, "objective": OBJECTIVES}[p.name]
@@ -551,6 +559,14 @@ def main(argv=None):
                   f"{np.nanmean(col('uncontrolled_mean_q')):.4g} vs throttle {np.nanmean(col('throttle_mean_q')):.4g}; "
                   f"largest {np.nanmax(col('max_q')):.4g} vs {np.nanmax(col('uncontrolled_max_q')):.4g} vs "
                   f"{np.nanmax(col('throttle_max_q')):.4g}; {dead}/{len(s)} rows went non-finite")
+        if measure == "mix":
+            def reached(name):
+                t = col(name)
+                return f"{np.isfinite(t).sum()}/{len(t)}" + (f" (mean {np.nanmean(t):.2f} T_L)" if np.isfinite(t).any() else "")
+
+            print(f"  ends at {np.nanmean(col('final_q')):.4g} vs uncontrolled {np.nanmean(col('uncontrolled_final_q')):.4g} "
+                  f"vs throttle {np.nanmean(col('throttle_final_q')):.4g}; got under q* on {reached('reach')} rows vs "
+                  f"{reached('uncontrolled_reach')} vs {reached('throttle_reach')}")
     if not args.no_plot:
         plot_all(path)
 

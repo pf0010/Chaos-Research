@@ -12,6 +12,7 @@
     .venv/bin/python kolmogorov/run_kolmogorov.py -obj max -q peak     # the fastest-spinning spot, wherever it is
     .venv/bin/python kolmogorov/run_kolmogorov.py -obj hold -q peak -dth 15  # hold the peak |ω| at 15
     .venv/bin/python kolmogorov/run_kolmogorov.py -obj event -q point -te 2  # |ω| at one point, at 2 T_L
+    .venv/bin/python kolmogorov/run_kolmogorov.py -obj min -q mix -anim  # mix a drop of dye into the flow
 
 Flags are run_control.py's where they mean the same thing: a lookahead window of
 -la Lyapunov times slides along a run of -T, -st steps at a time; each position trains its
@@ -27,7 +28,8 @@ maximum of |ω| over the grid) or point (|ω| at -pt X Y, fractions of the
 domain). -obj is what is wanted of it against q* (-dth, in the measure's
 units): below keeps it under q*, above keeps it over, max makes it as large as
 the effort penalty allows, hold keeps it at q*, and event asks for as much as
-can be had at one time, -te Lyapunov times in, and nothing before or after.
+can be had at one time, -te Lyapunov times in, and nothing before or after;
+min makes it as small as the effort penalty allows.
 Success is then the fraction of time on the side the objective wants (within
 -soft of q* for hold). Left out, -dth and -soft are the uncontrolled 95th
 percentile and standard deviation of the measure. Nothing bounds the action
@@ -43,10 +45,18 @@ read C·tanh(o/C) of its scaled observation o, which is o itself while the flow
 is as it is uncontrolled (|o| of a few) and never past ±C, so the law's output
 stops growing with the flow's energy.
 
+-q mix is a different kind of task: a drop of dye (red, in a film) is put in the
+flow at -pt, is carried by it and diffuses as fast as momentum does, and the
+measure is log₁₀ of how far it is from mixed: the dye's mix-norm, which falls
+as the drop is drawn out into filaments, over the drop's own. 0 at the start
+and −1 (the default q*) when mixed to a tenth. With -obj min the law stirs as
+much as λ lets it; `reach` is the time it took to get under q*. The dye does
+nothing to the flow, and the film shows it in place of the vorticity.
+
 The figure sets the run beside the same start uncontrolled and beside the
 constant mode-4 throttle at the run's own mean ‖a‖², the baseline any feedback
-law has to beat: forcing turned down for below, up for the objectives that
-raise q.
+law has to beat: forcing turned down for below and min, up for the objectives that
+raise q (and the other way about for the dye, which more forcing mixes faster).
 
 Starts are a saved set indexed by -seed: random attractor states by default
 (kolmogorov_measure.py starts), or with -set preburst states ~1.5 T_L before
@@ -72,7 +82,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from kolmogorov import LYAPUNOV_TIME, MEASURES, STARTS_DIR, Kolmogorov, check_seeds, load_starts
+from kolmogorov import LYAPUNOV_TIME, MEASURES, STARTS_DIR, check_seeds, load_starts, make_flow
 from kolmogorov_training import (
     DEFAULT_CHUNK,
     KBY_NAME,
@@ -99,12 +109,12 @@ from kolmogorov_training import (
 
 
 def uncontrolled_states_at(flow, start, step_indices):
-    """ω (physical) at the given step indices, uncontrolled from `start`."""
+    """The flow's picture (ω, or its dye) at the given step indices, uncontrolled from `start`."""
     out, state, at = [], start, 0
     for k in step_indices:
         state = jax.jit(lambda s, n=int(k - at): flow.rollout(s, n))(state) if k > at else state
         at = k
-        out.append(np.asarray(flow.vorticity(state)))
+        out.append(np.asarray(flow.picture(state)))
     return np.stack(out)
 
 
@@ -145,7 +155,8 @@ def main(argv=None):
                         help="width of the soft step, the scale of max and event, the band of hold "
                              "(default: 0.04 for D, else the uncontrolled standard deviation)")
     parser.add_argument("-q", "--measure", default=d["measure"], choices=MEASURES,
-                        help="what the task is about: D, the peak |ω|, or |ω| at -pt (default: %(default)s)")
+                        help="what the task is about: D, the peak |ω|, |ω| at -pt, or how far a drop of dye "
+                             "put in at -pt is from mixed (default: %(default)s)")
     parser.add_argument("-obj", "--objective", default=d["objective"], choices=OBJECTIVES,
                         help="what is wanted of it against q* (default: %(default)s)")
     parser.add_argument("-te", "--event", type=float, default=d["event"],
@@ -155,7 +166,8 @@ def main(argv=None):
     parser.add_argument("-os", "--obs_sat", type=float, default=d["obs_sat"],
                         help="the law reads C·tanh(o/C) of its scaled observation; 0 for o itself (default: %(default)s)")
     parser.add_argument("-pt", "--point", type=float, nargs=2, default=list(d["point"]), metavar=("X", "Y"),
-                        help="where -q point reads ω, as fractions of the domain (default: 0.5 0.5)")
+                        help="where -q point reads ω and where -q mix puts its drop of dye, as fractions of "
+                             "the domain (default: 0.5 0.5)")
     parser.add_argument("-re", "--re", type=float, default=d["re"])
     parser.add_argument("-modes", "--modes", type=int, nargs="+", default=list(d["modes"]))
     parser.add_argument("-obs", "--obs", default=d["obs"], choices=("speed", "uv", "modes"))
@@ -190,21 +202,24 @@ def main(argv=None):
         raise SystemExit(f"-fe {args.frame_every} must divide the stride (-st {args.stride}): "
                          "the frames inside a window are played back a whole number to the stride")
     dtype = jnp.float64 if args.fp64 else jnp.float32
-    flow = Kolmogorov(re=args.re, modes=values["modes"], dtype=dtype)
+    flow = make_flow(args.measure, re=args.re, modes=values["modes"], dtype=dtype)
     ctrl = Controller(flow, window=args.lookahead, stride=args.stride, iters=args.iters,
                       chunk=None if args.chunk == 0 else args.chunk, obs=args.obs,
                       measure=args.measure, objective=args.objective, point=values["point"],
                       obs_sat=args.obs_sat)
     starts = load_starts(flow.re, flow.n, args.start_set)
     check_seeds([args.seed], len(starts["omega_hat"]), args.start_set)
-    start = jnp.asarray(starts["omega_hat"][args.seed], flow.cdtype)
+    start = flow.prepare(starts["omega_hat"][args.seed], values["point"])
     print(f"{flow.describe()}; start {args.seed}; window {ctrl.seg} steps (K={ctrl.K}×M={ctrl.M}), "
           f"stride {ctrl.stride}, iters {ctrl.iters}")
     if (args.measure, args.objective) != ("D", "below"):
-        mean, std, q95 = measure_statistics(args.measure, values["point"], args.re)
-        print(f"objective {args.objective} of {args.measure}: success is time with {success_label(values)}, "
-              f"{star(values)} {args.threshold:g}, softness {args.softness:g}; uncontrolled {args.measure} is "
-              f"{mean:.3g} ± {std:.2g}, 95th percentile {q95:.3g}")
+        task = (f"objective {args.objective} of {args.measure}: success is time with {success_label(values)}, "
+                f"{star(values)} {args.threshold:g}, softness {args.softness:g}")
+        if args.measure == "mix":  # of a dye put in at the start: there is no standing distribution of it
+            print(task)
+        else:
+            mean, std, q95 = measure_statistics(args.measure, values["point"], args.re)
+            print(f"{task}; uncontrolled {args.measure} is {mean:.3g} ± {std:.2g}, 95th percentile {q95:.3g}")
 
     init = None
     if args.zero:
@@ -253,8 +268,9 @@ def main(argv=None):
 
     throttle = None
     if not args.zero and m["mean_a2"] > 0:
-        amp = throttle_amplitude(m["mean_a2"], throttle_sign(args.objective, args.threshold, m["uncontrolled_mean_q"]))
-        f4 = Kolmogorov(re=args.re, modes=(4,), dtype=dtype)
+        amp = throttle_amplitude(m["mean_a2"], throttle_sign(args.objective, args.threshold,
+                                                             m["uncontrolled_mean_q"], args.measure))
+        f4 = make_flow(args.measure, re=args.re, modes=(4,), dtype=dtype)
         Dt, qt = (x[:, 0] for x in constant_throttle(f4, start[None], [amp], steps, args.measure, values["point"]))
         throttle = (Dt, amp, qt)
         m["throttle_amplitude"] = amp
@@ -274,7 +290,7 @@ def main(argv=None):
         # the figure's stills are the same windows whether or not every window was kept
         keep = (idx <= steps) & (run.snap_windows % still_every == 0)
         tc = idx[keep] * flow.dt / LYAPUNOV_TIME
-        wc = np.stack([np.asarray(flow.vorticity(jnp.asarray(s[0]))) for s in run.snaps[keep]])
+        wc = np.stack([np.asarray(flow.picture(jnp.asarray(s[0]))) for s in run.snaps[keep]])
         wu = frames[1][idx[keep] // args.frame_every] if frames else uncontrolled_states_at(flow, start, idx[keep])
         snaps = ((tc, wc), (tc, wu))
 

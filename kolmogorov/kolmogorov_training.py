@@ -22,12 +22,14 @@ What is different is the system, not the loop:
               from that, so the law's output stops growing with the flow's energy.
     loss      task + λ·mean(‖a‖²)/A_REF², over the window's steps, both
               pathwise. No clip on a. The task is about a measure q of the
-              state -- D, the peak |ω|, or |ω| at a point -- through
+              state -- D, the peak |ω|, |ω| at a point, or how far a drop of
+              dye has been mixed (kolmogorov.DyedKolmogorov) -- through
               z = (q − q*)/softness, and is one of OBJECTIVES:
                   below   mean soft_step(z)      keep q under q* (the default,
                                                  with q = D: no bursts)
                   above   mean soft_step(−z)     keep q over q*: more bursts
                   max     −mean z                as much q as the effort buys
+                  min     mean z                 as little q as the effort buys
                   hold    mean z²                keep q at q*
                   event   −z at one fixed time   as much q as can be had then,
                                                  and nothing asked before or after
@@ -73,8 +75,14 @@ DEFAULT_SOFTNESS = 0.04  # ≈ σ_D uncontrolled
 DEFAULT_CHUNK = 20  # M, steps per checkpointed chunk
 A_REF = 0.5  # HydroGym's action bound: ‖a‖ = A_REF costs λ
 INIT_SCALE = 0.01
-OBJECTIVES = ("below", "above", "max", "hold", "event")
+OBJECTIVES = ("below", "above", "max", "min", "hold", "event")
 RAISING = ("above", "max", "event")  # the objectives that want q large
+LOWERING = ("below", "min")  # and small
+# "mix" is log₁₀ of the dye's mix-norm: q* is mixed to a tenth. The scale is a tenth of a decade,
+# which puts the default λ where the law stirs without running away (sweep_056: at λ·soft = 0.01
+# it ends 0.9 decades under no control with ‖a‖ 0.6; at 0.001 half the lanes go non-finite)
+MIX_THRESHOLD = -1.0
+MIX_SOFTNESS = 0.1
 DEFAULT_EVENT = 2.0  # Lyapunov times into the run
 DEFAULT_GRAD_CLIP = 0.0  # no clip on the window gradient's norm
 DEFAULT_OBS_SAT = 0.0  # the law reads the observation as it is
@@ -136,6 +144,8 @@ def measure_defaults(measure, point=POINT, re=RE, n=N):
     """
     if measure == "D":
         return DEFAULT_THRESHOLD, DEFAULT_SOFTNESS
+    if measure == "mix":  # of a dye the saved starts do not carry: there is no uncontrolled distribution to read
+        return MIX_THRESHOLD, MIX_SOFTNESS
     _, std, q95 = measure_statistics(measure, tuple(point), re, n)
     return float(f"{q95:.3g}"), float(f"{std:.3g}")
 
@@ -257,6 +267,8 @@ class Controller:
             return soft_step(-z)
         if self.objective == "max":
             return -z
+        if self.objective == "min":
+            return z
         if self.objective == "hold":
             return z * z
         return jnp.where(at == event, -z, 0.0)
@@ -600,9 +612,9 @@ def _own(D, steps):
 def success(D, threshold, steps=None, objective="below", softness=None):
     """Fraction of steps 1..T on the objective's side of q*, per lane. The start isn't the controller's.
 
-    `D` is the series of the measure the objective is about. "below" counts
-    D < D*; the objectives that want it large (RAISING) count D > D*; "hold"
-    counts D within `softness` of D*.
+    `D` is the series of the measure the objective is about. The objectives
+    that want it small (LOWERING) count D < D*; those that want it large
+    (RAISING) count D > D*; "hold" counts D within `softness` of D*.
 
     `steps` is each lane's own step count when D is padded past it; None means
     every row is the lane's own. A non-finite D inside a lane's own steps is a
@@ -611,19 +623,34 @@ def success(D, threshold, steps=None, objective="below", softness=None):
     early on the stretch before it.
     """
     D = np.asarray(D)
-    thr = np.broadcast_to(np.asarray(threshold, float), D.shape[1:])
     own = _own(D, steps)[1:]
-    if objective == "below":
-        good = D[1:] < thr
-    elif objective == "hold":
+    good = _wanted(D, threshold, objective, softness)[1:]
+    return (own & good).sum(0) / np.maximum(own.sum(0), 1)
+
+
+def _wanted(D, threshold, objective="below", softness=None):
+    """Where the series is on the side of q* the objective wants; a non-finite value never is."""
+    D = np.asarray(D)
+    thr = np.broadcast_to(np.asarray(threshold, float), D.shape[1:])
+    if objective in LOWERING:
+        return D < thr
+    if objective == "hold":
         if softness is None:
             raise ValueError("success under \"hold\" needs the softness: it is the band around q*")
-        good = np.abs(D[1:] - thr) < np.broadcast_to(np.asarray(softness, float), D.shape[1:])
-    elif objective in RAISING:
-        good = D[1:] > thr
-    else:
-        raise ValueError(f"unknown objective {objective!r}; known: {', '.join(OBJECTIVES)}")
-    return (own & good).sum(0) / np.maximum(own.sum(0), 1)
+        return np.abs(D - thr) < np.broadcast_to(np.asarray(softness, float), D.shape[1:])
+    if objective in RAISING:
+        return D > thr
+    raise ValueError(f"unknown objective {objective!r}; known: {', '.join(OBJECTIVES)}")
+
+
+def reach_time(D, threshold, dt, objective="below", softness=None):
+    """Lyapunov times until the series is first where the objective wants it, per lane; nan if it never is.
+
+    Counted from the first step, as success is: the start isn't the controller's.
+    """
+    good = _wanted(D, threshold, objective, softness)[1:]
+    first = (np.argmax(good, axis=0) + 1) * dt / LYAPUNOV_TIME
+    return np.where(good.any(0), first, np.nan)
 
 
 def burst_rate(D, threshold, dt, steps=None):
@@ -745,7 +772,8 @@ KRESULTS = ("success", "burst_rate", "mean_abs_a", "mean_a2", "frac_over_bound",
             "uncontrolled_success", "uncontrolled_burst_rate", "uncontrolled_mean_D",
             "throttle_amplitude", "throttle_success", "throttle_burst_rate", "throttle_mean_D", "dead",
             "mean_q", "max_q", "q_event", "uncontrolled_mean_q", "uncontrolled_max_q", "uncontrolled_q_event",
-            "throttle_mean_q", "throttle_max_q", "throttle_q_event")
+            "throttle_mean_q", "throttle_max_q", "throttle_q_event",
+            "reach", "final_q", "uncontrolled_reach", "uncontrolled_final_q", "throttle_reach", "throttle_final_q")
 
 
 def kresolve(name):
@@ -769,7 +797,8 @@ def kstem(values, keys):
     parts = []
     for name in keys:
         text = KBY_NAME[name].fmt(values[name])
-        parts.append(f"{KBY_NAME[name].key}{'' if text[:1].isdigit() else '-'}{text}")
+        # a word is set off from its key by a hyphen; a number is not, and a negative one brings its own
+        parts.append(f"{KBY_NAME[name].key}{'' if text[:1].isdigit() or text[:1] == '-' else '-'}{text}")
     return "_".join(parts) or "run"
 
 
@@ -783,25 +812,28 @@ def krelevant(values, names=None):
     """The parameters that say something about this run, of `names` (default: all).
 
     The event time is read by the "event" objective alone and the point by the
-    "point" measure alone; anywhere else they would be noise in a filename or a
+    "point" measure (where it reads ω) and the "mix" measure (where the drop of
+    dye starts) alone; anywhere else they would be noise in a filename or a
     caption.
     """
     names = [p.name for p in KPARAMS] if names is None else list(names)
     drop = set()
     if values.get("objective", "below") != "event":
         drop.add("event")
-    if values.get("measure", "D") != "point":
+    if values.get("measure", "D") not in ("point", "mix"):
         drop.add("point")
     return [n for n in names if n not in drop]
 
 
 def measure_label(values):
-    """What the measure is called on an axis: 'dissipation D', 'peak |ω|', '|ω| at (0.5, 0.5)'."""
+    """What the measure is called on an axis: 'dissipation D', 'peak |ω|', '|ω| at (0.5, 0.5)', the dye's mix-norm."""
     measure = values.get("measure", "D")
     if measure == "D":
         return "dissipation D"
     if measure == "peak":
         return "peak |ω| (smooth max)"
+    if measure == "mix":
+        return "log₁₀ mix-norm of the dye"
     x, y = values.get("point", POINT)
     return f"|ω| at ({x:g}, {y:g})·2π"
 
@@ -816,7 +848,7 @@ def success_label(values):
     objective = values.get("objective", "below")
     s = star(values)
     q = s[0]
-    if objective == "below":
+    if objective in LOWERING:
         return f"{q} < {s}"
     if objective == "hold":
         return f"|{q} − {s}| < softness"
@@ -830,9 +862,17 @@ def event_step(values, controller):
     return duration_steps(values["event"], controller.window, controller.seg)
 
 
-def throttle_sign(objective, threshold=None, uncontrolled_mean=None):
-    """Which way the constant mode-4 baseline pushes: down for "below", up to raise q, toward q* to hold it."""
-    if objective == "below":
+def throttle_sign(objective, threshold=None, uncontrolled_mean=None, measure="D"):
+    """Which way the constant mode-4 baseline pushes: down to lower q, up to raise it, toward q* to hold it.
+
+    That is for a measure of the vorticity, which more forcing raises. The dye
+    is the other way about: more forcing stirs it faster and so lowers "mix"
+    (0.017 of the starting mix-norm left after 4 T_L at a₁ = +1, 0.049 at 0
+    and 0.100 at −1, over 16 starts), so there the sign is reversed.
+    """
+    if measure == "mix":
+        return -throttle_sign(objective, threshold, uncontrolled_mean)
+    if objective in LOWERING:
         return -1.0
     if objective == "hold":
         return 1.0 if threshold > uncontrolled_mean else -1.0
@@ -844,8 +884,9 @@ def series_metrics(D, threshold, dt, q=None, objective="below", softness=None, e
 
     `D` is the dissipation along the lane's own steps and `q` the measure the
     objective is about (D itself when not given). Success and the burst rate
-    are of q against q*; `q_event` is q at the event's step, when there is one
-    inside the run.
+    are of q against q*; `reach` is how long q took to get where the objective
+    wants it (nan: it never did) and `final_q` where it ended; `q_event` is q
+    at the event's step, when there is one inside the run.
     """
     D = np.asarray(D).reshape(-1, 1)
     q = D if q is None else np.asarray(q).reshape(-1, 1)
@@ -855,6 +896,8 @@ def series_metrics(D, threshold, dt, q=None, objective="below", softness=None, e
         "mean_D": float(np.nanmean(D[1:])),
         "mean_q": float(np.nanmean(q[1:])),
         "max_q": float(np.nanmax(q[1:])),
+        "reach": float(reach_time(q, threshold, dt, objective, softness)[0]),
+        "final_q": float(q[-1, 0]),
     }
     if event_step is not None and event_step < len(q):
         out["q_event"] = float(q[event_step, 0])
@@ -934,10 +977,10 @@ def _free_replay(flow, every, count):
     def lane(s):
         def body(s, _):
             s = flow.rollout(s, every)
-            return s, flow.vorticity(s)
+            return s, flow.picture(s)
 
         _, frames = jax.lax.scan(body, s, None, length=count)
-        return jnp.concatenate([flow.vorticity(s)[None], frames])
+        return jnp.concatenate([flow.picture(s)[None], frames])
 
     return jax.jit(jax.vmap(lane))
 
@@ -952,7 +995,7 @@ def _law_replay(controller, every):
                 return flow.step(s, controller.action({"W": W, "b": b}, s)), None
 
             s, _ = jax.lax.scan(step, s, None, length=every)
-            return s, flow.vorticity(s)
+            return s, flow.picture(s)
 
         _, frames = jax.lax.scan(body, s, None, length=controller.stride // every)
         return frames
@@ -961,16 +1004,16 @@ def _law_replay(controller, every):
 
 
 def uncontrolled_frames(flow, starts, every, count):
-    """ω (physical) every `every` steps along the uncontrolled run from each start.
+    """The flow's picture (ω, or the dye of a dyed flow) every `every` steps along the uncontrolled run from each start.
 
-    `starts` is (B, n, n//2+1); returns (B, count+1, n, n), each start first.
+    `starts` is a batch of states; returns (B, count+1, n, n), each start first.
     Compiled once for a flow, a spacing, a count and a batch size.
     """
     return np.asarray(_free_replay(flow, every, count)(jnp.asarray(starts, flow.cdtype)))
 
 
 def controlled_frames(controller, lane, every):
-    """ω (physical) every `every` steps along one trained lane: (N·stride/every + 1, n, n), the start first.
+    """The flow's picture (ω, or the dye) every `every` steps along one trained lane: (N·stride/every + 1, n, n), the start first.
 
     The lane must have kept the state at the start of every window
     (snap_every=1). The frames inside a window are its stride played again
@@ -987,5 +1030,5 @@ def controlled_frames(controller, lane, every):
     snaps = jnp.asarray(lane.snaps[:, 0], flow.cdtype)
     inside = _law_replay(controller, every)(snaps, jnp.asarray(lane.W[:, 0], flow.dtype),
                                             jnp.asarray(lane.b[:, 0], flow.dtype))
-    first = flow.vorticity(snaps[0])[None]
+    first = flow.picture(snaps[0])[None]
     return np.asarray(jnp.concatenate([first, inside.reshape(-1, *inside.shape[2:])]))
