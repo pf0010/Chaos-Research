@@ -7,11 +7,14 @@
     .venv/bin/python kolmogorov/sweep_kolmogorov.py ... --dry-run                       # print the plan only
     .venv/bin/python kolmogorov/sweep_kolmogorov.py ... -anim                           # and a film of every lane
     .venv/bin/python kolmogorov/sweep_kolmogorov.py ... -anim lam=1,3,10 seed=0:7:1     # of these lanes only
+    .venv/bin/python kolmogorov/sweep_kolmogorov.py -sw seed=0:15:1 -sw lam=0.01,0.1,1 -obj max   # raise ⟨ω²⟩ instead
+    .venv/bin/python kolmogorov/sweep_kolmogorov.py -sw seed=0:15:1 -sw obj=below,above -sw q=D,peak
 
 As sweep.py, with the Kolmogorov parameters (kolmogorov_training.KPARAMS):
-start (seed), λ, learning rate, D* and softness are per-lane arrays and ride
-in one batch, compiled once; window, stride, iters, modes, Re and observation
-change the computation and split the grid into groups; the duration is
+start (seed), λ, learning rate, q*, softness, event time and gradient clip (-gc)
+are per-lane arrays and ride in one batch, compiled once; window, stride, iters,
+modes, Re, observation and its saturation (-os), measure (-q), objective (-obj)
+and point change the computation and split the grid into groups; the duration is
 nested -- each lane is trained once, to the longest, and shorter durations are
 read off it. Batches are capped at -b lanes.
 
@@ -22,6 +25,14 @@ Each sweep claims the next plots/sweep_NNN (shared numbering with sweep.py)
 and writes success.csv -- the parameters, then success, burst rate, mean |a|
 and the same start's uncontrolled success and burst rate -- a manifest, and
 the success-by-start, occupancy-histogram and success-vs-λ figures.
+
+The task is run_kolmogorov.py's: -q is the measure it is about (D, peak,
+point) and -obj what is wanted of it (below, above, max, hold, event), and
+success, the burst rate and the mean_q / max_q / q_event columns are all of
+that measure against q* (-dth), for the run, for no control and for the
+throttle, which pushes the way the objective does. Left out, -dth and -soft
+follow each grid point's measure. An event time (-te) must fall inside every
+duration it is swept with.
 
 Each trained lane also gets its own summary in lane_runs/, as run_kolmogorov.py
 -s writes one: a figure of D(t) beside no control and the equal-effort throttle,
@@ -65,7 +76,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from kolmogorov import ROOT, Kolmogorov, check_seeds, load_starts
+from kolmogorov import MEASURES, ROOT, Kolmogorov, check_seeds, load_starts
 from kolmogorov_training import (
     DEFAULT_CHUNK,
     KBATCHABLE,
@@ -74,18 +85,25 @@ from kolmogorov_training import (
     KPARAMS,
     KRESULTS,
     KSHAPING,
+    OBJECTIVES,
     Controller,
     _parse_modes,
-    constant_throttle_D,
+    constant_throttle,
     controlled_frames,
     duration_steps,
+    event_step,
     init_params,
     kcsv_value,
     kdefaults,
     kresolve,
     kstem,
     lane_metrics,
+    measure_defaults,
+    measure_label,
+    series_metrics,
+    success_label,
     throttle_amplitude,
+    throttle_sign,
     train_receding_horizon,
     uncontrolled_frames,
 )
@@ -127,7 +145,8 @@ def group_grid(grid):
     return groups
 
 
-def save_lane_run(directory, name_keys, flow, cut, point, metrics, uncontrolled_D, throttle_D, amplitude):
+def save_lane_run(directory, name_keys, flow, cut, point, metrics, uncontrolled_D, throttle_D, amplitude,
+                  uncontrolled_q, throttle_q):
     """One lane's summary figure, metrics and trajectories, as run_kolmogorov.py -s writes them.
 
     Drawn from the sweep's own run rather than a rerun of it, so the figure is
@@ -139,13 +158,14 @@ def save_lane_run(directory, name_keys, flow, cut, point, metrics, uncontrolled_
     stem = kstem(point, name_keys)
     # the plotter narrates each file, which from hundreds of lanes buries the log
     with contextlib.redirect_stdout(io.StringIO()):
-        plot_run_summary(flow, cut, point, uncontrolled_D, throttle=(throttle_D, amplitude), save=True,
-                         out_dir=directory, name_keys=name_keys)
+        plot_run_summary(flow, cut, point, uncontrolled_D, throttle=(throttle_D, amplitude, throttle_q), save=True,
+                         out_dir=directory, name_keys=name_keys, uncontrolled_q=uncontrolled_q)
     with open(os.path.join(directory, stem + ".json"), "w") as f:
         json.dump({"values": {k: list(v) if isinstance(v, tuple) else v for k, v in point.items()},
                    "metrics": metrics, "flow": flow.describe()}, f, indent=2)
     np.savez_compressed(os.path.join(directory, stem + ".npz"), D=cut.D[:, 0], a=cut.a[:, 0], U=uncontrolled_D,
-                        throttle=throttle_D, W=cut.W[:, 0], b=cut.b[:, 0], history=cut.history[:, 0])
+                        throttle=throttle_D, W=cut.W[:, 0], b=cut.b[:, 0], history=cut.history[:, 0],
+                        q=cut.q[:, 0], Uq=uncontrolled_q, throttle_q=throttle_q)
 
 
 def longest(points):
@@ -209,8 +229,8 @@ class Films:
         """Queue the films of a trained batch.
 
         `lanes` is [(row of `starts`, cut, point, uncontrolled D, (throttle D,
-        amplitude))], each lane at its longest duration and cut with its
-        snapshots kept.
+        amplitude, throttle q), uncontrolled q)], each lane at its longest
+        duration and cut with its snapshots kept.
         """
         chosen = [lane for lane in lanes if self.wants(lane[2])]
         if not chosen:
@@ -235,11 +255,12 @@ class Films:
                 # padded to a full call, so the last few starts do not compile their own
                 rows = [row_of[s] for s in part] + [row_of[part[-1]]] * (FRAME_STARTS - len(part))
                 free = uncontrolled_frames(flow, starts[np.array(rows)], self.every, frames_in).astype(np.float16)
-                for row, cut, point, lane_U, throttle in (lane for lane in same if lane[2]["seed"] in part):
+                for row, cut, point, lane_U, throttle, lane_Uq in (lane for lane in same if lane[2]["seed"] in part):
                     frames = controlled_frames(controller, cut, self.every)[: frames_in + 1].astype(np.float16)
                     self._queue(light, cut._replace(snaps=None, snap_windows=None, end=None), point, lane_U, frames,
                                 free[part.index(point["seed"])], self.every, throttle=throttle, fps=self.fps,
-                                out_dir=self.directory, name_keys=self.name_keys, verbose=False)
+                                out_dir=self.directory, name_keys=self.name_keys, verbose=False,
+                                uncontrolled_q=lane_Uq)
         finished = {future for future in self.pending if future.done()}
         self.pending -= finished
         self._collect(finished)
@@ -274,7 +295,9 @@ def train_group(shape, lanes, args, lane_dir=None, name_keys=None, films=None):
     flow4 = Kolmogorov(re=values["re"], modes=(4,), dtype=dtype)
     starts = load_starts(values["re"], start_set=values["start_set"])
     ctrl = Controller(flow, window=values["lookahead"], stride=values["stride"], iters=values["iters"],
-                      chunk=None if args.chunk == 0 else args.chunk, obs=values["obs"])
+                      chunk=None if args.chunk == 0 else args.chunk, obs=values["obs"],
+                      measure=values["measure"], objective=values["objective"], point=values["point"],
+                      obs_sat=values["obs_sat"])
     keys = list(lanes)
     lane_vals = [dict(zip(KBATCHABLE, k)) for k in keys]
     farthest = max(p["duration"] for pts in lanes.values() for p in pts)
@@ -297,9 +320,10 @@ def train_group(shape, lanes, args, lane_dir=None, name_keys=None, films=None):
             threshold=[v["threshold"] for v in chunk],
             softness=[v["softness"] for v in chunk],
             init=init, snap_every=1 if filmed else None, verbose=args.verbose,
+            event=[v["event"] for v in chunk], grad_clip=[v["grad_clip"] for v in chunk],
         )
         print(f"  {len(chunk)} lane(s) to {farthest:g} T_L in {time.time() - t0:.0f}s", flush=True)
-        U = ctrl.uncontrolled(s0, int(run.steps.max()))
+        U, Uq = ctrl.free_series(s0, int(run.steps.max()))
 
         # every (lane, duration) cut, then one batched throttle run per duration
         cuts, saved = [], []
@@ -311,32 +335,37 @@ def train_group(shape, lanes, args, lane_dir=None, name_keys=None, films=None):
                 if point is not longest(lanes[keys[lo + i]]):
                     # only the film needs the states, and it is of the longest
                     cut = cut._replace(snaps=None, snap_windows=None)
-                m = lane_metrics(cut.D[:, 0], cut.a[:-1, 0], v["threshold"], flow.dt, U[: steps + 1, i])
+                how = dict(objective=values["objective"], softness=v["softness"], event_step=event_step(point, ctrl))
+                m = lane_metrics(cut.D[:, 0], cut.a[:-1, 0], v["threshold"], flow.dt, U[: steps + 1, i],
+                                 q=cut.q[:, 0], uncontrolled_q=Uq[: steps + 1, i], **how)
                 m["dead"] = int(cut.dead[0])
-                cuts.append((i, steps, point, m, cut))
+                cuts.append((i, steps, point, m, cut, how))
 
         for steps in sorted({c[1] for c in cuts}):
             group = [c for c in cuts if c[1] == steps]
-            amps = [throttle_amplitude(c[3]["mean_a2"]) for c in group]
-            T = constant_throttle_D(flow4, s0[np.array([c[0] for c in group])], amps, steps)
-            for j, (i, _, point, m, cut) in enumerate(group):
-                t = lane_metrics(T[:, j], np.zeros((steps, 1)), point["threshold"], flow.dt)
-                m.update({"throttle_amplitude": amps[j], "throttle_success": t["success"],
-                          "throttle_burst_rate": t["burst_rate"], "throttle_mean_D": t["mean_D"]})
+            # the baseline pushes the way the objective does: forcing down to lower q, up to raise it
+            amps = [throttle_amplitude(c[3]["mean_a2"], throttle_sign(values["objective"], c[2]["threshold"],
+                                                                      c[3]["uncontrolled_mean_q"])) for c in group]
+            T, Tq = constant_throttle(flow4, s0[np.array([c[0] for c in group])], amps, steps,
+                                      values["measure"], values["point"])
+            for j, (i, _, point, m, cut, how) in enumerate(group):
+                m["throttle_amplitude"] = amps[j]
+                m.update(series_metrics(T[:, j], point["threshold"], flow.dt, Tq[:, j], prefix="throttle_", **how))
                 rows.append({**point, **m})
                 # one summary and one film a lane, at its longest duration: the others are its start
                 if (lane_dir or filmed) and point is longest(lanes[keys[lo + i]]):
-                    saved.append((i, cut, point, m, U[: steps + 1, i], T[:, j], amps[j]))
+                    saved.append((i, cut, point, m, U[: steps + 1, i], T[:, j], amps[j], Uq[: steps + 1, i], Tq[:, j]))
 
         if lane_dir and saved:
             t0 = time.time()
-            for _, cut, point, m, lane_U, lane_T, amp in saved:
-                save_lane_run(lane_dir, name_keys, flow, cut, point, m, lane_U, lane_T, amp)
+            for _, cut, point, m, lane_U, lane_T, amp, lane_Uq, lane_Tq in saved:
+                save_lane_run(lane_dir, name_keys, flow, cut, point, m, lane_U, lane_T, amp, lane_Uq, lane_Tq)
             print(f"  {len(saved)} lane summaries in {lane_dir} in {time.time() - t0:.0f}s", flush=True)
         yield rows
         # once the rows are out and in the csv: queuing can wait on films still being drawn
         if filmed:
-            films.draw(ctrl, s0, [(i, cut, point, lane_U, (lane_T, amp)) for i, cut, point, _, lane_U, lane_T, amp in saved])
+            films.draw(ctrl, s0, [(i, cut, point, lane_U, (lane_T, amp, lane_Tq), lane_Uq)
+                                  for i, cut, point, _, lane_U, lane_T, amp, lane_Uq, lane_Tq in saved])
 
 
 def write_csv(path, rows):
@@ -376,10 +405,19 @@ def main(argv=None):
         if p.name == "modes":
             run.add_argument(*flags, dest=p.name, type=int, nargs="+", default=list(p.default), metavar="K",
                              help=f"{p.label} [{kind}] (default: {' '.join(map(str, p.default))})")
-        elif p.name in ("start_set", "obs"):
-            choices = ("attractor", "preburst") if p.name == "start_set" else ("speed", "uv", "modes")
+        elif p.name == "point":
+            run.add_argument(*flags, dest=p.name, type=float, nargs=2, default=list(p.default), metavar=("X", "Y"),
+                             help=f"{p.label}, for -q point [{kind}] (default: {' '.join(map(str, p.default))})")
+        elif p.name in ("start_set", "obs", "measure", "objective"):
+            choices = {"start_set": ("attractor", "preburst"), "obs": ("speed", "uv", "modes"),
+                       "measure": MEASURES, "objective": OBJECTIVES}[p.name]
             run.add_argument(*flags, dest=p.name, default=p.default, choices=choices,
                              help=f"{p.label} [{kind}] (default: %(default)s)")
+        elif p.name in ("threshold", "softness"):
+            other = "95th percentile" if p.name == "threshold" else "standard deviation"
+            run.add_argument(*flags, dest=p.name, type=p.parse, default=None,
+                             help=f"{p.label} [{kind}] (default: {d[p.name]} for the measure D, "
+                                  f"else the measure's uncontrolled {other})")
         else:
             run.add_argument(*flags, dest=p.name, type=p.parse, default=d[p.name],
                              help=f"{p.label} [{kind}] (default: %(default)s)")
@@ -416,8 +454,18 @@ def main(argv=None):
 
     base = {p.name: getattr(args, p.name) for p in KPARAMS}
     base["modes"] = tuple(base["modes"])
+    base["point"] = tuple(base["point"])
     axes = dict(parse_axis(s) for s in args.sweep) or {"seed": list(range(8))}
     grid = build_grid(axes, base)
+    for point in grid:
+        # a threshold and softness left out follow the point's own measure
+        if point["threshold"] is None or point["softness"] is None:
+            q_star, soft = measure_defaults(point["measure"], point["point"], point["re"])
+            point["threshold"] = q_star if point["threshold"] is None else point["threshold"]
+            point["softness"] = soft if point["softness"] is None else point["softness"]
+        if point["objective"] == "event" and not 0 < point["event"] <= point["duration"]:
+            raise SystemExit(f"the event time (te={point['event']:g}) must fall inside every duration it is "
+                             f"swept with (T={point['duration']:g})")
     groups = group_grid(grid)
 
     selection = None if args.animate is None else dict(parse_axis(s) for s in args.animate)
@@ -486,11 +534,23 @@ def main(argv=None):
         }, f, indent=2)
     print(f"wrote {path} ({len(rows)} rows) in {runtime:.0f}s")
 
-    s = np.array([r["success"] for r in rows])
-    u = np.array([r["uncontrolled_success"] for r in rows])
-    th = np.array([r["throttle_success"] for r in rows])
-    print(f"mean success {s.mean():.4f} vs uncontrolled {u.mean():.4f} vs throttle at equal ‖a‖² {th.mean():.4f}; "
-          f"{(s > u).sum()}/{len(s)} rows beat no control, {(s > th).sum()} beat the throttle")
+    tasks = {}
+    for r in rows:
+        tasks.setdefault((r["measure"], r["objective"], r["point"]), []).append(r)
+    for (measure, objective, _), task_rows in tasks.items():
+        def col(name):
+            return np.array([r[name] for r in task_rows], float)
+
+        s, u, th = col("success"), col("uncontrolled_success"), col("throttle_success")
+        print(f"{objective} of {measure}, success the time with {success_label(task_rows[0])}: "
+              f"mean success {s.mean():.4f} vs uncontrolled {u.mean():.4f} vs throttle at equal ‖a‖² {th.mean():.4f}; "
+              f"{(s > u).sum()}/{len(s)} rows beat no control, {(s > th).sum()} beat the throttle")
+        if (measure, objective) != ("D", "below"):
+            dead = int((col("dead") >= 0).sum())
+            print(f"  mean {measure_label(task_rows[0])} {np.nanmean(col('mean_q')):.4g} vs uncontrolled "
+                  f"{np.nanmean(col('uncontrolled_mean_q')):.4g} vs throttle {np.nanmean(col('throttle_mean_q')):.4g}; "
+                  f"largest {np.nanmax(col('max_q')):.4g} vs {np.nanmax(col('uncontrolled_max_q')):.4g} vs "
+                  f"{np.nanmax(col('throttle_max_q')):.4g}; {dead}/{len(s)} rows went non-finite")
     if not args.no_plot:
         plot_all(path)
 

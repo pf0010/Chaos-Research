@@ -251,11 +251,14 @@ def test_vmapped_window_gradient_equals_the_lane_alone():
 # -- Phase 4: the receding loop -----------------------------------------------
 
 
-def _by_hand(c, state, params, adam, lr, lam, dstar, soft):
+def _by_hand(c, state, params, adam, lr, lam, dstar, soft, event=0, clip=0.0):
     """One window of one lane, written out: iters Adam steps, then the stride."""
     grad = jax.jit(c.window_grad)
     for _ in range(c.iters):
-        _, g = grad(params, state, lam, dstar, soft)
+        _, g = grad(params, state, lam, dstar, soft, event)
+        norm = float(jnp.sqrt(sum(jnp.sum(x * x) for x in g.values())))
+        if clip and norm > clip:
+            g = {k: v * (clip / norm) for k, v in g.items()}
         params, adam = adam_update(params, g, adam, jnp.asarray(lr, F64))
     step = jax.jit(lambda s, p: c.flow.step(s, c.action(p, s)))
     D, A = [], []
@@ -335,6 +338,7 @@ def test_prefix_equals_a_shorter_run():
         alone = short.lane(i)
         assert np.array_equal(read.W, alone.W)
         assert np.array_equal(read.D, alone.D, equal_nan=True)
+        assert np.array_equal(read.q, alone.q, equal_nan=True)
         assert np.array_equal(read.a, alone.a, equal_nan=True)
         assert np.array_equal(read.history, alone.history)
 
@@ -357,11 +361,12 @@ def _lane_batch(params, i):
 
 
 def test_window_update_compiles_once():
-    """Per-lane λ, lr, D*, softness and starts are arguments: new values reuse the compiled window."""
+    """Per-lane λ, lr, D*, softness, gradient clip and starts are arguments: new values reuse the compiled window."""
     flow, c, starts, params = _setup(batch=2, stride=5)
     _run(c, starts, params, TINY)
     train_receding_horizon(c, starts[::-1], duration=2 * TINY, learning_rate=[0.02, 0.005],
-                           effort_weight=[0.0, 1.0], threshold=[0.1, 0.3], softness=[0.01, 0.1], init=params)
+                           effort_weight=[0.0, 1.0], threshold=[0.1, 0.3], softness=[0.01, 0.1], init=params,
+                           grad_clip=[0.0, 0.5])
     assert c.traces == 1, c.traces
 
 
@@ -468,6 +473,274 @@ def test_a_film_selection_takes_the_lanes_it_names():
     assert matches(point, dict([parse_axis("modes=567,4567")]))
     assert not matches(point, dict([parse_axis("lam=0.3"), parse_axis("seed=4")]))  # every name must take it
     assert not matches(point, dict([parse_axis("T=4")]))  # a lane is matched at its longest duration
+
+
+# -- other tasks: the measure and the objective ---------------------------------
+
+# q* and softness near each measure's uncontrolled level, so every task term is live
+TASK_KNOBS = {"D": (0.12, 0.04), "peak": (9.0, 1.5), "point": (1.5, 1.5)}
+
+
+def _task(measure, objective, batch=1, stride=5, **kw):
+    flow = Kolmogorov(dtype=F64)
+    c = Controller(flow, window=TINY, stride=stride, iters=2, chunk=10, measure=measure, objective=objective, **kw)
+    starts = jnp.asarray(load_starts()["omega_hat"][:batch])
+    params = init_params(jax.random.PRNGKey(0), batch, flow.num_modes, c.obs_dim, scale=0.3, dtype=F64)
+    return flow, c, starts, params
+
+
+def test_measures_read_the_vorticity():
+    flow = Kolmogorov(dtype=F64)
+    state = jnp.asarray(load_starts()["omega_hat"][3])
+    w = np.asarray(flow.vorticity(state))
+
+    assert float(flow.measure_fn("D")(state)) == float(flow.dissipation(state))
+    # the Fourier sum at a grid point is the grid's value there
+    for i, j in ((32, 32), (5, 17), (0, 63)):
+        q = float(flow.measure_fn("point", (i / flow.n, j / flow.n))(state))
+        assert abs(q - abs(w[i, j])) < 1e-12 * np.abs(w).max(), (i, j)
+    # between grid points it is still ω: the value the same spectrum has on a grid twice as fine
+    n = flow.n
+    fine_hat = np.zeros((2 * n, n + 1), complex)
+    fine_hat[: n // 2, : n // 2 + 1] = np.asarray(state)[: n // 2]
+    fine_hat[-n // 2 :, : n // 2 + 1] = np.asarray(state)[n // 2 :]
+    fine = np.fft.irfft2(4 * fine_hat, s=(2 * n, 2 * n))
+    assert np.abs(fine[::2, ::2] - w).max() < 1e-12 * np.abs(w).max()
+    for i, j in ((32, 32), (5, 17), (0, 63)):
+        q = float(flow.measure_fn("point", ((i + 0.5) / n, (j + 0.5) / n))(state))
+        assert abs(q - abs(fine[2 * i + 1, 2 * j + 1])) < 1e-12 * np.abs(w).max(), (i, j)
+
+    peak = float(flow.peak_vorticity(state))
+    assert np.abs(w).mean() < peak <= np.abs(w).max()
+    assert np.abs(w).max() - peak < 1.5  # close enough to the maximum to stand for it
+
+
+def test_above_is_below_reversed():
+    """soft_step(−z) = 1 − soft_step(z): with no effort penalty the losses sum to 1 and the gradients cancel."""
+    _, below, starts, params = _task("D", "below")
+    _, above, _, _ = _task("D", "above")
+    p = _lane(params, 0)
+    args = (starts[0], 0.0, *TASK_KNOBS["D"])
+    (lb, _), gb = jax.jit(below.window_grad)(p, *args)
+    (la, _), ga = jax.jit(above.window_grad)(p, *args)
+    assert abs(float(la + lb) - 1) < 1e-13
+    assert np.abs(_flat(ga) + _flat(gb)).max() < 1e-10 * np.abs(_flat(gb)).max()
+    assert np.abs(_flat(gb)).max() > 0
+
+
+def test_every_task_gradient_matches_finite_differences():
+    for measure, objective, event in (("D", "above", 0), ("D", "max", 0), ("peak", "max", 0), ("peak", "hold", 0),
+                                      ("point", "below", 0), ("point", "event", 12)):
+        _, c, starts, params = _task(measure, objective)
+        p = _lane(params, 0)
+        args = (starts[0], 0.1, *TASK_KNOBS[measure], event)
+        (_, (task, _)), g = jax.jit(c.window_grad)(p, *args)
+        assert abs(float(task)) > 0, (measure, objective)
+
+        key = jax.random.PRNGKey(7)
+        d = {"W": jax.random.normal(key, p["W"].shape, F64),
+             "b": jax.random.normal(jax.random.split(key)[0], p["b"].shape, F64)}
+        eps = 1e-5
+        loss = jax.jit(lambda q: c.window_loss(q, *args)[0])
+        fd = float((loss({k: p[k] + eps * d[k] for k in p}) - loss({k: p[k] - eps * d[k] for k in p})) / (2 * eps))
+        ad = float(jnp.sum(g["W"] * d["W"]) + jnp.sum(g["b"] * d["b"]))
+        assert abs(fd - ad) < 1e-6 * max(abs(ad), 1e-8), (measure, objective, fd, ad)
+
+
+def test_the_event_is_one_step_of_the_window():
+    flow, c, starts, params = _task("point", "event")
+    p = _lane(params, 0)
+    q_star, soft = TASK_KNOBS["point"]
+    q_of = flow.measure_fn("point")
+
+    state, at = starts[0], {}
+    step = jax.jit(lambda s: flow.step(s, c.action(p, s)))
+    for i in range(1, c.seg + 1):
+        state = step(state)
+        at[i] = float(q_of(state))
+
+    for event in (1, 12, c.seg):
+        loss, (task, _) = c.window_loss(p, starts[0], 0.0, q_star, soft, event)
+        assert abs(float(loss) + (at[event] - q_star) / soft) < 1e-12, event
+
+    # outside the window there is no task: what is left is the effort penalty and its gradient
+    effort = jax.jit(jax.grad(lambda q: 0.1 * c.window_loss(q, starts[0], 0.1, q_star, soft, 5)[1][1]))(p)
+    for event in (0, -30, c.seg + 1):
+        (loss, (task, eff)), g = jax.jit(c.window_grad)(p, starts[0], 0.1, q_star, soft, event)
+        assert float(task) == 0 and abs(float(loss - 0.1 * eff)) < 1e-15, event
+        assert np.abs(_flat(g) - _flat(effort)).max() < 1e-12 * np.abs(_flat(effort)).max(), event
+
+
+def test_the_loop_hands_each_window_its_share_of_the_event():
+    """A fixed moment of the run is `event − k·stride` steps into window k, and q is recorded beside D."""
+    flow, c, starts, params = _task("point", "event")
+    q_star, soft = TASK_KNOBS["point"]
+    event = 1.5 * TINY  # step 30 of 40: outside the first two windows, inside the rest
+    run = train_receding_horizon(c, starts, duration=2 * TINY, learning_rate=0.01, effort_weight=0.1,
+                                 threshold=q_star, softness=soft, init=params, event=event)
+    assert run.windows.tolist() == [8]
+
+    q_of = jax.jit(flow.measure_fn("point"))
+    state, p = starts[0], _lane(params, 0)
+    adam = adam_init(p)
+    assert _close(run.q[0, 0], q_of(state))
+    for k in range(8):
+        state, p, adam, D, _ = _by_hand(c, state, p, adam, 0.01, 0.1, q_star, soft, 30 - 5 * k)
+        assert _close(run.W[k, 0], p["W"], 1e-9), k
+        assert _close(run.D[1 + 5 * k : 6 + 5 * k, 0], D, 1e-9), k
+        assert _close(run.q[5 + 5 * k, 0], q_of(state), 1e-9), k
+        # the task is zero until the event is inside the window, and once it has passed
+        assert (run.history[2 * k, 0, 1] != 0) == (1 <= 30 - 5 * k <= c.seg), k
+    assert np.isfinite(run.q).all() and not np.array_equal(run.q, run.D)
+
+    for bad in (0.0, 2.5 * TINY):  # before the first step, or after the run has ended
+        try:
+            train_receding_horizon(c, starts, duration=2 * TINY, init=params, event=bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"an event at {bad} of a run of {2 * TINY} should have been refused")
+
+
+def test_a_clipped_gradient_is_scaled_to_the_clip_before_adam():
+    flow, c, starts, params = _setup(batch=1, stride=5)
+    free = _run(c, starts, params, TINY)
+    norms = free.history[:, 0, 3]
+    # between the norms the run met, so that some iterations are clipped and some are not
+    clip = float(np.sort(norms)[len(norms) // 2])
+    assert norms.min() < clip < norms.max()
+
+    run = _run(c, starts, params, TINY, grad_clip=clip)
+    knobs = (KNOBS["lam"], KNOBS["dstar"], KNOBS["soft"])
+    state, p = starts[0], _lane(params, 0)
+    adam = adam_init(p)
+    for k in range(4):
+        state, p, adam, D, _ = _by_hand(c, state, p, adam, 0.01, *knobs, clip=clip)
+        assert _close(run.W[k, 0], p["W"], 1e-9) and _close(run.D[1 + 5 * k : 6 + 5 * k, 0], D, 1e-9), k
+    assert not _close(run.W[-1], free.W[-1], 1e-6)
+    assert (run.history[:, 0, 3] > clip).any()  # the history keeps the norm from before the clip
+
+    # a clip over every norm, and no clip, are the same run exactly
+    loose = _run(c, starts, params, TINY, grad_clip=10 * norms.max())
+    assert np.array_equal(loose.W, free.W) and np.array_equal(loose.D, free.D)
+
+
+def test_a_saturated_observation_is_the_observation_until_it_is_large():
+    flow = Kolmogorov(dtype=F64)
+    plain = Controller(flow, window=TINY, stride=5, iters=2, chunk=10)
+    sat = Controller(flow, window=TINY, stride=5, iters=2, chunk=10, obs_sat=3.0)
+    starts = jnp.asarray(load_starts()["omega_hat"][:1])
+    params = init_params(jax.random.PRNGKey(0), 1, flow.num_modes, plain.obs_dim, scale=0.3, dtype=F64)
+    p = _lane(params, 0)
+
+    o = np.asarray(plain.observe(starts[0]))
+    assert _close(sat.observe(starts[0]), 3 * np.tanh(o / 3), 1e-14)
+    # a flow driven far from the uncontrolled one: the plain observation follows it, the saturated one stops at ±3
+    far = 20 * starts[0]
+    assert np.abs(np.asarray(plain.observe(far))).max() > 30
+    assert np.abs(np.asarray(sat.observe(far))).max() <= 3
+    bound = 3 * np.abs(np.asarray(p["W"])).sum(1) + np.abs(np.asarray(p["b"]))
+    assert (np.abs(np.asarray(sat.action(p, far))) <= bound).all()
+    assert (np.abs(np.asarray(plain.action(p, far))) > bound).any()
+
+    # and the window gradient is still the gradient
+    args = (starts[0], KNOBS["lam"], KNOBS["dstar"], KNOBS["soft"])
+    (_, _), g = jax.jit(sat.window_grad)(p, *args)
+    key = jax.random.PRNGKey(7)
+    d = {"W": jax.random.normal(key, p["W"].shape, F64), "b": jax.random.normal(jax.random.split(key)[0], p["b"].shape, F64)}
+    eps = 1e-5
+    loss = jax.jit(lambda q: sat.window_loss(q, *args)[0])
+    fd = float((loss({k: p[k] + eps * d[k] for k in p}) - loss({k: p[k] - eps * d[k] for k in p})) / (2 * eps))
+    ad = float(jnp.sum(g["W"] * d["W"]) + jnp.sum(g["b"] * d["b"]))
+    assert abs(fd - ad) < 1e-6 * max(abs(ad), 1e-8), (fd, ad)
+
+    try:
+        Controller(flow, window=TINY, stride=5, obs_sat=-1.0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a negative saturation level should have been refused")
+
+
+def test_q_is_D_when_the_measure_is_D():
+    flow, c, starts, params = _setup(batch=1, stride=5)
+    run = _run(c, starts, params, TINY)
+    assert np.array_equal(run.q, run.D)
+    D, q = c.free_series(starts, 20)
+    assert np.array_equal(D, q) and np.array_equal(D, c.uncontrolled(starts, 20))
+
+
+def test_baselines_carry_the_measure():
+    from kolmogorov_training import constant_throttle, constant_throttle_D
+
+    flow, c, starts, _ = _task("peak", "max")
+    D, q = c.free_series(starts, 10)
+    assert _close(D[0, 0], flow.dissipation(starts[0])) and _close(q[0, 0], flow.peak_vorticity(starts[0]))
+
+    f4 = Kolmogorov(modes=(4,), dtype=F64)
+    Dt, qt = constant_throttle(f4, starts, [0.0], 10, "peak")
+    assert _close(Dt, D, 1e-12) and _close(qt, q, 1e-12)  # no throttle is no control
+    up, _ = constant_throttle(f4, starts, [0.5], 10)
+    assert up[-1, 0] > D[-1, 0] and np.array_equal(up, constant_throttle_D(f4, starts, [0.5], 10))
+
+
+def test_success_is_on_the_objectives_side():
+    from kolmogorov_training import series_metrics, throttle_amplitude, throttle_sign
+
+    D = np.array([[0.0], [0.1], [0.3], [0.19], [0.21], [0.5]])
+    assert success(D, 0.2).tolist() == [0.4]
+    for objective in ("above", "max", "event"):
+        assert success(D, 0.2, objective=objective).tolist() == [0.6]
+    assert success(D, 0.2, objective="hold", softness=0.05).tolist() == [0.4]
+
+    # a lane that blew up is not where any objective wants it
+    blown = np.where(np.arange(6)[:, None] > 2, np.nan, D)
+    assert success(blown, 0.2).tolist() == [0.2]
+    assert success(blown, 0.2, objective="above").tolist() == [0.2]
+    assert success(blown, 0.2, objective="hold", softness=0.05).tolist() == [0.0]
+
+    m = lane_metrics(D[:, 0], np.zeros((5, 4)), 0.2, 0.01, objective="event", event_step=2, q=10 * D[:, 0])
+    assert m["success"] == 1.0 and m["q_event"] == 3.0 and m["max_q"] == 5.0 and abs(m["mean_D"] - 0.26) < 1e-15
+    assert "q_event" not in series_metrics(D, 0.2, 0.01, event_step=9)  # an event past this cut of the run
+
+    # the equal-effort baseline pushes the way the objective does
+    assert throttle_amplitude(0.04) == -0.2 and throttle_amplitude(0.04, throttle_sign("max")) == 0.2
+    assert throttle_sign("below") == -1 and throttle_sign("above") == 1 and throttle_sign("event") == 1
+    assert throttle_sign("hold", 0.3, 0.1) == 1 and throttle_sign("hold", 0.05, 0.1) == -1
+
+
+def test_task_parameters_name_and_default_themselves():
+    from kolmogorov_training import kdefaults, krelevant, kstem, measure_defaults, measure_statistics
+    from sweep_kolmogorov import build_grid, group_grid, parse_axis
+
+    assert measure_defaults("D") == (0.2, 0.04)
+    for measure in ("peak", "point"):
+        mean, std, q95 = measure_statistics(measure)
+        q_star, soft = measure_defaults(measure)
+        assert mean < q_star and abs(q_star - q95) < 0.01 * q95 and abs(soft - std) < 0.01 * std
+
+    # the event time and the point are named only where they are read
+    values = kdefaults()
+    assert "event" not in krelevant(values) and "point" not in krelevant(values)
+    assert "obj-below" in kstem(values, krelevant(values)) and "q-D" in kstem(values, krelevant(values))
+    values.update(measure="point", objective="event")
+    stem = kstem(values, krelevant(values))
+    assert "te2p00" in stem and "pt0p500x0p500" in stem, stem
+
+    # the task splits a sweep into groups; the event time rides in a batch
+    axes = dict([parse_axis("obj=below,above,max"), parse_axis("q=D,peak"), parse_axis("te=1,2"),
+                 parse_axis("pt=0.5|0.5,0.25|0.75")])
+    assert axes["point"] == [(0.5, 0.5), (0.25, 0.75)]
+    groups = group_grid(build_grid(axes, kdefaults()))
+    assert len(groups) == 3 * 2 * 2 and all(len(lanes) == 2 for lanes in groups.values())
+    # the clip rides in a batch as well; the saturation changes the law and splits one
+    both = group_grid(build_grid(dict([parse_axis("gc=0,100"), parse_axis("os=0,3")]), kdefaults()))
+    assert len(both) == 2 and all(len(lanes) == 2 for lanes in both.values())
+    for bad in ("obj=sideways", "q=enstrophy"):
+        try:
+            parse_axis(bad)
+        except SystemExit:
+            continue
+        raise AssertionError(f"{bad} should have been refused")
 
 
 if __name__ == "__main__":

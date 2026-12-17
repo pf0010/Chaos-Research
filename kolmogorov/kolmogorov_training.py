@@ -16,19 +16,40 @@ What is different is the system, not the loop:
     law       a ∈ R^m, the amplitudes of the actuated forcing modes (kolmogorov.MODES
               or a subset), from o, the probe observation centred and scaled by
               its uncontrolled statistics. Evaluated every step, held across the
-              step's five stages.
-    loss      mean soft_step((D − D*)/softness) + λ·mean(‖a‖²)/A_REF², over the
-              window's steps, both pathwise. No clip on a.
+              step's five stages. With `obs_sat` = c > 0 the law reads
+              c·tanh(o/c) instead: o itself where the flow is as it is
+              uncontrolled, and never past ±c however far the flow is driven
+              from that, so the law's output stops growing with the flow's energy.
+    loss      task + λ·mean(‖a‖²)/A_REF², over the window's steps, both
+              pathwise. No clip on a. The task is about a measure q of the
+              state -- D, the peak |ω|, or |ω| at a point -- through
+              z = (q − q*)/softness, and is one of OBJECTIVES:
+                  below   mean soft_step(z)      keep q under q* (the default,
+                                                 with q = D: no bursts)
+                  above   mean soft_step(−z)     keep q over q*: more bursts
+                  max     −mean z                as much q as the effort buys
+                  hold    mean z²                keep q at q*
+                  event   −z at one fixed time   as much q as can be had then,
+                                                 and nothing asked before or after
     memory    the window's gradient goes through an outer scan of K chunks,
               each a jax.checkpoint-ed inner scan of M steps, so the tape is K
               states plus one chunk rather than the whole window.
 
 One jitted `window_update = vmap(lane_update)` does a window for every lane:
 the iterations, then the stride of undifferentiated steps that emit D and a.
-Per-lane λ, learning rate, D*, softness, start and live flag are array
-arguments, so a sweep over them compiles once; window length, stride, iters,
-batch, dtype and dt are the shape and so split a sweep into groups. A Python
+Per-lane λ, learning rate, q*, softness, event time, start and live flag are
+array arguments, so a sweep over them compiles once; window length, stride,
+iters, measure, objective, batch, dtype and dt are the shape and so split a
+sweep into groups. A Python
 loop drives the windows.
+
+With a per-lane `grad_clip` > 0 a window gradient whose norm is over it is
+scaled down to it before Adam sees it. Adam's steps do not depend on the
+gradient's size, only on its size beside the gradients it remembers (for about
+1/(1 − b2) = 1000 iterations), so one gradient a thousand times the rest leaves
+it all but still for as long: that is what the clip is against, and its level
+is the task's own scale of gradient (the history's fourth column, which stays
+the norm before clipping).
 
 A lane whose state goes non-finite is frozen from then on (learning rate zero)
 and reported, rather than allowed to stop the batch.
@@ -41,7 +62,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from kolmogorov import LYAPUNOV_TIME, Kolmogorov, load_starts
+from kolmogorov import LYAPUNOV_TIME, MEASURES, N, POINT, RE, Kolmogorov, load_starts
 
 DEFAULT_ITERS = 3
 DEFAULT_STRIDE = 50  # steps: T_L/16 at dt = 0.01
@@ -52,6 +73,11 @@ DEFAULT_SOFTNESS = 0.04  # ≈ σ_D uncontrolled
 DEFAULT_CHUNK = 20  # M, steps per checkpointed chunk
 A_REF = 0.5  # HydroGym's action bound: ‖a‖ = A_REF costs λ
 INIT_SCALE = 0.01
+OBJECTIVES = ("below", "above", "max", "hold", "event")
+RAISING = ("above", "max", "event")  # the objectives that want q large
+DEFAULT_EVENT = 2.0  # Lyapunov times into the run
+DEFAULT_GRAD_CLIP = 0.0  # no clip on the window gradient's norm
+DEFAULT_OBS_SAT = 0.0  # the law reads the observation as it is
 
 
 def soft_step(z):
@@ -86,6 +112,32 @@ def obs_scaling(flow, kind, stats=None):
     mean = jnp.asarray(stats[f"obs_{kind}_mean"], flow.dtype)
     std = jnp.asarray(stats[f"obs_{kind}_std"], flow.dtype)
     return mean, jnp.where(std > 0, std, 1.0)
+
+
+@functools.lru_cache(maxsize=None)
+def measure_statistics(measure, point=POINT, re=RE, n=N):
+    """(mean, std, 95th percentile) of a measure over the saved attractor starts.
+
+    The starts are independent states of the uncontrolled flow, so this is its
+    distribution of q, to the accuracy of a few hundred samples.
+    """
+    flow = Kolmogorov(re=re, n=n, modes=(), dtype=jnp.float64)
+    states = jnp.asarray(load_starts(re, n)["omega_hat"], flow.cdtype)
+    q = np.asarray(jax.vmap(flow.measure_fn(measure, tuple(point)))(states))
+    return float(q.mean()), float(q.std()), float(np.quantile(q, 0.95))
+
+
+def measure_defaults(measure, point=POINT, re=RE, n=N):
+    """(q*, softness) when none is given: the uncontrolled 95th percentile and standard deviation.
+
+    For D these are the constants the controller has always used, which are
+    the same two statistics of the long uncontrolled run; for the other
+    measures they are read off the saved starts, to three figures.
+    """
+    if measure == "D":
+        return DEFAULT_THRESHOLD, DEFAULT_SOFTNESS
+    _, std, q95 = measure_statistics(measure, tuple(point), re, n)
+    return float(f"{q95:.3g}"), float(f"{std:.3g}")
 
 
 def init_params(key, batch, modes, obs_dim, scale=INIT_SCALE, dtype=jnp.float32):
@@ -133,7 +185,10 @@ class Controller:
     """The law, the window loss and the jitted window update for one shape.
 
     Shape is everything that changes the computation: the flow (grid, dt,
-    modes, dtype), window length, chunking, stride, iters and the observation.
+    modes, dtype), window length, chunking, stride, iters, the observation,
+    what the task is -- `measure` (kolmogorov.MEASURES; `point` is where
+    the "point" measure reads ω) and `objective` (OBJECTIVES) -- and `obs_sat`,
+    the level the scaled observation saturates at (0: it does not).
     """
 
     def __init__(
@@ -146,8 +201,21 @@ class Controller:
         obs="speed",
         obs_stats=None,
         checkpoint=True,
+        measure="D",
+        objective="below",
+        point=POINT,
+        obs_sat=DEFAULT_OBS_SAT,
     ):
+        if obs_sat < 0:
+            raise ValueError(f"the observation saturates at a positive level, or 0 for not at all; got {obs_sat}")
+        self.obs_sat = float(obs_sat)
+        if measure not in MEASURES:
+            raise ValueError(f"unknown measure {measure!r}; known: {', '.join(MEASURES)}")
+        if objective not in OBJECTIVES:
+            raise ValueError(f"unknown objective {objective!r}; known: {', '.join(OBJECTIVES)}")
         self.flow = flow
+        self.measure, self.objective, self.point = measure, objective, tuple(float(c) for c in point)
+        self._q = flow.measure_fn(measure, self.point)
         self.window = float(window)
         self.chunk = chunk
         self.seg = window_steps(window, flow.dt, chunk)
@@ -170,48 +238,74 @@ class Controller:
     # -- the law ---------------------------------------------------------------
 
     def observe(self, state):
-        return (self._obs(state) - self.obs_mean) / self.obs_std
+        o = (self._obs(state) - self.obs_mean) / self.obs_std
+        if self.obs_sat:
+            o = self.obs_sat * jnp.tanh(o / self.obs_sat)
+        return o
 
     def action(self, params, state):
         return params["W"] @ self.observe(state) + params["b"]
 
     # -- the window objective --------------------------------------------------
 
-    def window_loss(self, params, state, lam, dstar, softness):
+    def task_term(self, q, dstar, softness, at, event):
+        """What the state reached after `at` steps of the window adds to the task."""
+        z = (q - dstar) / softness
+        if self.objective == "below":
+            return soft_step(z)
+        if self.objective == "above":
+            return soft_step(-z)
+        if self.objective == "max":
+            return -z
+        if self.objective == "hold":
+            return z * z
+        return jnp.where(at == event, -z, 0.0)
+
+    def window_loss(self, params, state, lam, dstar, softness, event=0):
+        """The window's loss and its (task, effort) parts.
+
+        `event` is read by the "event" objective alone: how many steps into
+        this window its one moment falls. Outside 1..seg it is not in the
+        window, and the task is zero.
+        """
         flow = self.flow
 
-        def step(carry, _):
+        def step(carry, at):
             s, task, effort = carry
             a = self.action(params, s)
             s = flow.step(s, a)
-            D = flow.dissipation(s)
-            return (s, task + soft_step((D - dstar) / softness), effort + jnp.sum(a * a)), None
+            q = self._q(s)
+            return (s, task + self.task_term(q, dstar, softness, at, event), effort + jnp.sum(a * a)), None
 
-        def chunk(carry, _):
-            carry, _ = jax.lax.scan(step, carry, None, length=self.M)
+        def chunk(carry, done):
+            carry, _ = jax.lax.scan(step, carry, done + 1 + jnp.arange(self.M))
             return carry, None
 
         if self.checkpoint:
             chunk = jax.checkpoint(chunk)
 
         zero = jnp.zeros((), flow.dtype)
-        (_, task, effort), _ = jax.lax.scan(chunk, (state, zero, zero), None, length=self.K)
-        task = task / self.seg
+        (_, task, effort), _ = jax.lax.scan(chunk, (state, zero, zero), self.M * jnp.arange(self.K))
+        if self.objective != "event":  # the event is one step's term, not a mean over the window
+            task = task / self.seg
         effort = effort / self.seg / A_REF**2
         return task + lam * effort, (task, effort)
 
-    def window_grad(self, params, state, lam, dstar, softness):
-        return jax.value_and_grad(self.window_loss, has_aux=True)(params, state, lam, dstar, softness)
+    def window_grad(self, params, state, lam, dstar, softness, event=0):
+        return jax.value_and_grad(self.window_loss, has_aux=True)(params, state, lam, dstar, softness, event)
 
     # -- one window, one lane --------------------------------------------------
 
-    def _lane_update(self, state, params, adam, lr, lam, dstar, softness):
+    def _lane_update(self, state, params, adam, lr, lam, dstar, softness, event, clip):
         self.traces += 1
 
         def iteration(carry, _):
             params, adam = carry
-            (loss, (task, effort)), grads = self.window_grad(params, state, lam, dstar, softness)
+            (loss, (task, effort)), grads = self.window_grad(params, state, lam, dstar, softness, event)
             gnorm = jnp.sqrt(sum(jnp.sum(g * g) for g in jax.tree_util.tree_leaves(grads)))
+            # a factor of exactly 1 unless the norm is over the clip, so no clip is the gradient untouched
+            shrink = jnp.where((clip > 0) & (gnorm > clip), clip / gnorm, 1.0)
+            grads = jax.tree_util.tree_map(lambda g: g * shrink, grads)
             params, adam = adam_update(params, grads, adam, lr)
             return (params, adam), jnp.stack([loss, task, effort, gnorm])
 
@@ -220,28 +314,36 @@ class Controller:
         def apply(s, _):
             a = self.action(params, s)
             s = self.flow.step(s, a)
-            return s, (self.flow.dissipation(s), a)
+            return s, (self.flow.dissipation(s), self._q(s), a)
 
-        end, (D, a) = jax.lax.scan(apply, state, None, length=self.stride)
-        return end, params, adam, history, D, a
+        end, (D, q, a) = jax.lax.scan(apply, state, None, length=self.stride)
+        return end, params, adam, history, D, q, a
 
-    def uncontrolled(self, states, steps):
-        """D along `steps` uncontrolled steps from each start: (steps+1, B)."""
+    def free_series(self, states, steps):
+        """D and the measure q along `steps` uncontrolled steps from each start: (steps+1, B) each."""
         flow = self.flow
 
         @jax.jit
         def run(states):
             def lane(s):
+                def both(s):
+                    return jnp.stack([flow.dissipation(s), self._q(s)])
+
                 def body(s, _):
                     s = flow.step(s, None)
-                    return s, flow.dissipation(s)
+                    return s, both(s)
 
-                _, D = jax.lax.scan(body, s, None, length=steps)
-                return jnp.concatenate([flow.dissipation(s)[None], D])
+                _, series = jax.lax.scan(body, s, None, length=steps)
+                return jnp.concatenate([both(s)[None], series])
 
             return jax.vmap(lane)(states)
 
-        return np.asarray(run(states)).T
+        series = np.asarray(run(states))  # (B, steps+1, 2)
+        return series[..., 0].T, series[..., 1].T
+
+    def uncontrolled(self, states, steps):
+        """D along `steps` uncontrolled steps from each start: (steps+1, B)."""
+        return self.free_series(states, steps)[0]
 
 
 class KolmogorovRun(NamedTuple):
@@ -250,7 +352,10 @@ class KolmogorovRun(NamedTuple):
     `W`, `b` carry a window axis in front of the batch axis. `D` and `a` are the
     stitched trajectory: D[t] at state t, a[t] the action applied from state t,
     nan past a lane's own `steps` (a[steps] is nan: the last state's action is
-    never applied). `history` is (N·iters, B, 4): loss, task, effort, |grad|.
+    never applied). `q` is the measure the objective is about along the same
+    states, D itself when that is the measure; `series()` is q, or D for a run
+    from before there was one. `history` is (N·iters, B, 4): loss, task,
+    effort, |grad|.
     `snaps` are ω̂ at the start of every `snap_every`-th window.
     """
 
@@ -271,6 +376,10 @@ class KolmogorovRun(NamedTuple):
     init_W: Optional[np.ndarray] = None
     init_b: Optional[np.ndarray] = None
     end: Optional[np.ndarray] = None  # (B, n, n//2+1), state after the last window's stride
+    q: Optional[np.ndarray] = None  # (steps+1, B)
+
+    def series(self):
+        return self.D if self.q is None else self.q
 
     def lane(self, i):
         n = int(self.windows[i])
@@ -289,6 +398,7 @@ class KolmogorovRun(NamedTuple):
             init_W=None if self.init_W is None else self.init_W[i : i + 1],
             init_b=None if self.init_b is None else self.init_b[i : i + 1],
             end=None if self.end is None else self.end[i : i + 1],
+            q=None if self.q is None else self.q[: steps + 1, i : i + 1],
         )
 
     def cut(self, steps):
@@ -311,6 +421,7 @@ class KolmogorovRun(NamedTuple):
             snaps=None if self.snaps is None else self.snaps[keep],
             snap_windows=None if self.snap_windows is None else self.snap_windows[keep],
             end=None,
+            q=None if self.q is None else self.q[: steps + 1],
         )
 
 
@@ -330,12 +441,17 @@ def train_receding_horizon(
     key=None,
     snap_every=None,
     verbose=False,
+    event=DEFAULT_EVENT,
+    grad_clip=DEFAULT_GRAD_CLIP,
 ):
     """A window sliding along `duration` Lyapunov times, a law per position.
 
     `starts` is (B, n, n//2+1), one ω̂ per lane. `duration`,
-    `learning_rate`, `effort_weight`, `threshold` and `softness` may each be per
-    lane. A lane that runs out of windows first sits out the rest with a
+    `learning_rate`, `effort_weight`, `threshold`, `softness`, `event` and
+    `grad_clip` (the most a window gradient's norm may be; 0 for no clip) may
+    each be per lane. `threshold` is q* in the units of the controller's
+    measure. `event` is when the "event" objective's one moment falls, in
+    Lyapunov times from the start; no other objective reads it. A lane that runs out of windows first sits out the rest with a
     learning rate of zero, which leaves its law exactly where it was.
     `init` is {"W": (B, m, o), "b": (B, m)}; drawn from `key` when not given.
     """
@@ -358,6 +474,13 @@ def train_receding_horizon(
     lam = _per_lane(effort_weight, batch, rdt)
     dstar = _per_lane(threshold, batch, rdt)
     soft = _per_lane(softness, batch, rdt)
+    clip = _per_lane(grad_clip, batch, rdt)
+    event_steps = np.zeros(batch, int)
+    if c.objective == "event":
+        events = np.broadcast_to(np.asarray(event, dtype=float), (batch,))
+        event_steps = np.array([duration_steps(e, c.window, c.seg) for e in events])
+        if ((event_steps < 1) | (event_steps > totals)).any():
+            raise ValueError("the event must fall inside the run: a step or more in, and no later than its end")
 
     if init is None:
         key = jax.random.PRNGKey(0) if key is None else key
@@ -369,7 +492,9 @@ def train_receding_horizon(
     m = flow.num_modes
     D = np.full((total + 1, batch), np.nan)
     a = np.full((total + 1, batch, m), np.nan)
+    q = np.full((total + 1, batch), np.nan)
     D[0] = np.asarray(jax.vmap(flow.dissipation)(states))
+    q[0] = np.asarray(jax.vmap(c._q)(states))
     laws_W = np.empty((n, batch, m, c.obs_dim), np.float32 if rdt == jnp.float32 else np.float64)
     laws_b = np.empty((n, batch, m), laws_W.dtype)
     history = np.empty((n * c.iters, batch, 4))
@@ -387,20 +512,22 @@ def train_receding_horizon(
         if reset:
             adam = adam_reset(adam, jnp.ones(batch, bool))
 
-        states, params, adam, hist, d, act = c.window_update(
-            states, params, adam, jnp.asarray(np.where(live, lr, 0.0), rdt), lam, dstar, soft
+        states, params, adam, hist, d, meas, act = c.window_update(
+            states, params, adam, jnp.asarray(np.where(live, lr, 0.0), rdt), lam, dstar, soft,
+            jnp.asarray(event_steps - offset, jnp.int32), clip,
         )
 
         laws_W[k], laws_b[k] = np.asarray(params["W"]), np.asarray(params["b"])
         history[k * c.iters : (k + 1) * c.iters] = np.moveaxis(np.asarray(hist), 0, 1)
-        d, act = np.asarray(d), np.asarray(act)  # (B, stride), (B, stride, m)
+        d, meas, act = np.asarray(d), np.asarray(meas), np.asarray(act)  # (B, stride) twice, (B, stride, m)
 
         for i in np.flatnonzero(k < windows):
             length = min(c.stride, totals[i] - offset)
             D[offset + 1 : offset + length + 1, i] = d[i, :length]
+            q[offset + 1 : offset + length + 1, i] = meas[i, :length]
             a[offset : offset + length, i] = act[i, :length]
 
-        finite = np.isfinite(d).all(1) & np.isfinite(laws_W[k]).all((1, 2))
+        finite = np.isfinite(d).all(1) & np.isfinite(meas).all(1) & np.isfinite(laws_W[k]).all((1, 2))
         newly = (dead < 0) & ~finite
         dead[newly] = k
         if verbose and newly.any():
@@ -436,6 +563,7 @@ def train_receding_horizon(
         init_W=init_W,
         init_b=init_b,
         end=np.asarray(states),
+        q=q,
     )
 
 
@@ -469,18 +597,33 @@ def _own(D, steps):
     return np.arange(len(D)).reshape(-1, *[1] * (D.ndim - 1)) <= steps
 
 
-def success(D, threshold, steps=None):
-    """Fraction of steps 1..T with D < D*, per lane. The start isn't the controller's.
+def success(D, threshold, steps=None, objective="below", softness=None):
+    """Fraction of steps 1..T on the objective's side of q*, per lane. The start isn't the controller's.
+
+    `D` is the series of the measure the objective is about. "below" counts
+    D < D*; the objectives that want it large (RAISING) count D > D*; "hold"
+    counts D within `softness` of D*.
 
     `steps` is each lane's own step count when D is padded past it; None means
     every row is the lane's own. A non-finite D inside a lane's own steps is a
-    lane that blew up, and is time not spent below D*: dropping those steps
-    would score a lane that died early on the quiet stretch before it.
+    lane that blew up, and is time not spent where the objective wants it,
+    whichever side that is: dropping those steps would score a lane that died
+    early on the stretch before it.
     """
     D = np.asarray(D)
     thr = np.broadcast_to(np.asarray(threshold, float), D.shape[1:])
     own = _own(D, steps)[1:]
-    return (own & (D[1:] < thr)).sum(0) / np.maximum(own.sum(0), 1)
+    if objective == "below":
+        good = D[1:] < thr
+    elif objective == "hold":
+        if softness is None:
+            raise ValueError("success under \"hold\" needs the softness: it is the band around q*")
+        good = np.abs(D[1:] - thr) < np.broadcast_to(np.asarray(softness, float), D.shape[1:])
+    elif objective in RAISING:
+        good = D[1:] > thr
+    else:
+        raise ValueError(f"unknown objective {objective!r}; known: {', '.join(OBJECTIVES)}")
+    return (own & good).sum(0) / np.maximum(own.sum(0), 1)
 
 
 def burst_rate(D, threshold, dt, steps=None):
@@ -532,6 +675,25 @@ def _decimal(places):
     return lambda value: decimal_tag(value, places)
 
 
+def _parse_point(text):
+    if isinstance(text, (list, tuple)):
+        point = tuple(float(c) for c in text)
+    else:
+        point = tuple(float(c) for c in str(text).replace(",", "|").split("|") if str(c).strip())
+    if len(point) != 2:
+        raise ValueError(f"a point is two numbers, x and y as fractions of the domain; got {text!r}")
+    return point
+
+
+def _choice(known, what):
+    def parse(text):
+        if text not in known:
+            raise SystemExit(f"unknown {what} {text!r}; known: {', '.join(known)}")
+        return text
+
+    return parse
+
+
 def _parse_modes(text):
     if isinstance(text, (list, tuple)):
         return tuple(int(k) for k in text)
@@ -544,8 +706,8 @@ KPARAMS = (
     Param("learning_rate", "lr", "-lr", "learning rate", DEFAULT_LR, float, _decimal(4), batchable=True),
     Param("effort_weight", "lam", "-lam", "λ (control-effort penalty)", DEFAULT_EFFORT_WEIGHT, float,
           _decimal(3), batchable=True),
-    Param("threshold", "dth", "-dth", "D* (dissipation threshold)", DEFAULT_THRESHOLD, float, _decimal(3),
-          batchable=True),
+    Param("threshold", "dth", "-dth", "threshold D* (q* for another measure)", DEFAULT_THRESHOLD, float,
+          _decimal(3), batchable=True),
     Param("softness", "soft", "-soft", "soft-step width", DEFAULT_SOFTNESS, float, _decimal(3), batchable=True),
     Param("lookahead", "la", "-la", "lookahead window (Lyapunov times)", 1.0, float, _decimal(3)),
     Param("duration", "T", "-T", "run duration (Lyapunov times)", 4.0, float, _decimal(1),
@@ -561,6 +723,17 @@ KPARAMS = (
     # which saved set -seed indexes: random attractor states, or states ~1.5 T_L
     # before an uncontrolled burst (kolmogorov_measure.py preburst)
     Param("start_set", "set", "-set", "start set", "attractor", str, str),
+    # what the task is about, and which way it pushes (the module docstring's table)
+    Param("measure", "q", "-q", "measure q", "D", _choice(MEASURES, "measure"), str),
+    Param("objective", "obj", "-obj", "objective", "below", _choice(OBJECTIVES, "objective"), str),
+    # read by the "event" objective and the "point" measure alone
+    Param("event", "te", "-te", "event time (Lyapunov times)", DEFAULT_EVENT, float, _decimal(2), batchable=True),
+    # how the training is kept well-behaved when the flow is driven far from its uncontrolled state
+    Param("grad_clip", "gc", "-gc", "gradient-norm clip (0: none)", DEFAULT_GRAD_CLIP, float, _decimal(1),
+          batchable=True),
+    Param("obs_sat", "os", "-os", "observation saturation (0: none)", DEFAULT_OBS_SAT, float, _decimal(1)),
+    Param("point", "pt", "-pt", "point (x, y; fractions of the domain)", POINT, _parse_point,
+          lambda v: "x".join(decimal_tag(c) for c in v), show=lambda v: ",".join(f"{c:g}" for c in v)),
 )
 
 KBY_NAME = {p.name: p for p in KPARAMS}
@@ -570,7 +743,9 @@ KNESTED = [p.name for p in KPARAMS if p.nested]
 KSHAPING = [p.name for p in KPARAMS if not p.batchable and not p.nested]
 KRESULTS = ("success", "burst_rate", "mean_abs_a", "mean_a2", "frac_over_bound", "mean_D",
             "uncontrolled_success", "uncontrolled_burst_rate", "uncontrolled_mean_D",
-            "throttle_amplitude", "throttle_success", "throttle_burst_rate", "throttle_mean_D", "dead")
+            "throttle_amplitude", "throttle_success", "throttle_burst_rate", "throttle_mean_D", "dead",
+            "mean_q", "max_q", "q_event", "uncontrolled_mean_q", "uncontrolled_max_q", "uncontrolled_q_event",
+            "throttle_mean_q", "throttle_max_q", "throttle_q_event")
 
 
 def kresolve(name):
@@ -599,66 +774,156 @@ def kstem(values, keys):
 
 
 def kcsv_value(name, value):
-    if name == "modes":
+    if name in ("modes", "point"):
         return "|".join(str(k) for k in value)
     return value
 
 
-def lane_metrics(lane_D, lane_a, threshold, dt, uncontrolled_D=None, throttle_D=None, throttle_amplitude=None):
-    """The csv's result columns for one lane (arrays over its own steps)."""
-    D = lane_D.reshape(-1, 1)
-    eff = effort_summary(lane_a.reshape(-1, 1, lane_a.shape[-1]))
+def krelevant(values, names=None):
+    """The parameters that say something about this run, of `names` (default: all).
+
+    The event time is read by the "event" objective alone and the point by the
+    "point" measure alone; anywhere else they would be noise in a filename or a
+    caption.
+    """
+    names = [p.name for p in KPARAMS] if names is None else list(names)
+    drop = set()
+    if values.get("objective", "below") != "event":
+        drop.add("event")
+    if values.get("measure", "D") != "point":
+        drop.add("point")
+    return [n for n in names if n not in drop]
+
+
+def measure_label(values):
+    """What the measure is called on an axis: 'dissipation D', 'peak |ω|', '|ω| at (0.5, 0.5)'."""
+    measure = values.get("measure", "D")
+    if measure == "D":
+        return "dissipation D"
+    if measure == "peak":
+        return "peak |ω| (smooth max)"
+    x, y = values.get("point", POINT)
+    return f"|ω| at ({x:g}, {y:g})·2π"
+
+
+def star(values):
+    """The threshold's symbol: D* for dissipation, q* for any other measure."""
+    return "D*" if values.get("measure", "D") == "D" else "q*"
+
+
+def success_label(values):
+    """What `success` is the fraction of time of, for this objective: 'D < D*', 'q > q*', '|q − q*| < soft'."""
+    objective = values.get("objective", "below")
+    s = star(values)
+    q = s[0]
+    if objective == "below":
+        return f"{q} < {s}"
+    if objective == "hold":
+        return f"|{q} − {s}| < softness"
+    return f"{q} > {s}"
+
+
+def event_step(values, controller):
+    """The step the "event" objective's moment falls on, or None under any other objective."""
+    if values.get("objective", "below") != "event":
+        return None
+    return duration_steps(values["event"], controller.window, controller.seg)
+
+
+def throttle_sign(objective, threshold=None, uncontrolled_mean=None):
+    """Which way the constant mode-4 baseline pushes: down for "below", up to raise q, toward q* to hold it."""
+    if objective == "below":
+        return -1.0
+    if objective == "hold":
+        return 1.0 if threshold > uncontrolled_mean else -1.0
+    return 1.0
+
+
+def series_metrics(D, threshold, dt, q=None, objective="below", softness=None, event_step=None, prefix=""):
+    """The columns one trajectory is scored by: the controlled run's, or with a `prefix` a baseline's.
+
+    `D` is the dissipation along the lane's own steps and `q` the measure the
+    objective is about (D itself when not given). Success and the burst rate
+    are of q against q*; `q_event` is q at the event's step, when there is one
+    inside the run.
+    """
+    D = np.asarray(D).reshape(-1, 1)
+    q = D if q is None else np.asarray(q).reshape(-1, 1)
     out = {
-        "success": float(success(D, threshold)[0]),
-        "burst_rate": float(burst_rate(D, threshold, dt)[0]),
+        "success": float(success(q, threshold, objective=objective, softness=softness)[0]),
+        "burst_rate": float(burst_rate(q, threshold, dt)[0]),
+        "mean_D": float(np.nanmean(D[1:])),
+        "mean_q": float(np.nanmean(q[1:])),
+        "max_q": float(np.nanmax(q[1:])),
+    }
+    if event_step is not None and event_step < len(q):
+        out["q_event"] = float(q[event_step, 0])
+    return {prefix + k: v for k, v in out.items()}
+
+
+def lane_metrics(lane_D, lane_a, threshold, dt, uncontrolled_D=None, throttle_D=None, throttle_amplitude=None,
+                 *, objective="below", softness=None, event_step=None, q=None, uncontrolled_q=None,
+                 throttle_q=None):
+    """The csv's result columns for one lane (arrays over its own steps).
+
+    The `q` series are the measure the objective is about, beside each D; left
+    out, the measure is D. `threshold` is q* in the measure's units.
+    """
+    eff = effort_summary(lane_a.reshape(-1, 1, lane_a.shape[-1]))
+    how = dict(objective=objective, softness=softness, event_step=event_step)
+    own = series_metrics(lane_D, threshold, dt, q, **how)
+    out = {
+        "success": own.pop("success"),
+        "burst_rate": own.pop("burst_rate"),
         "mean_abs_a": float(eff["mean_abs_a"][0]),
         "mean_a2": float(eff["mean_a2"][0]),
         "frac_over_bound": float(eff["frac_over_bound"][0]),
-        "mean_D": float(np.nanmean(D[1:])),
+        **own,
     }
     if uncontrolled_D is not None:
-        U = uncontrolled_D.reshape(-1, 1)
-        out.update({
-            "uncontrolled_success": float(success(U, threshold)[0]),
-            "uncontrolled_burst_rate": float(burst_rate(U, threshold, dt)[0]),
-            "uncontrolled_mean_D": float(np.mean(U[1:])),
-        })
+        out.update(series_metrics(uncontrolled_D, threshold, dt, uncontrolled_q, prefix="uncontrolled_", **how))
     if throttle_D is not None:
-        T = throttle_D.reshape(-1, 1)
-        out.update({
-            "throttle_amplitude": float(throttle_amplitude),
-            "throttle_success": float(success(T, threshold)[0]),
-            "throttle_burst_rate": float(burst_rate(T, threshold, dt)[0]),
-            "throttle_mean_D": float(np.mean(T[1:])),
-        })
+        out["throttle_amplitude"] = float(throttle_amplitude)
+        out.update(series_metrics(throttle_D, threshold, dt, throttle_q, prefix="throttle_", **how))
     return out
 
 
-def throttle_amplitude(mean_a2):
-    """The constant mode-4 action with the same mean ‖a‖² as a run: −√mean‖a‖².
+def throttle_amplitude(mean_a2, sign=-1.0):
+    """The constant mode-4 action with the same mean ‖a‖² as a run: ±√mean‖a‖².
 
-    Negative, since a negative a₁ is what lowers D (the constant-action table)."""
-    return -float(np.sqrt(max(mean_a2, 0.0)))
+    Negative by default, since a negative a₁ is what lowers D (the
+    constant-action table); throttle_sign has the sign for each objective."""
+    return float(sign) * float(np.sqrt(max(mean_a2, 0.0)))
 
 
-def constant_throttle_D(flow4, states, amplitudes, steps):
-    """D along `steps` steps under a constant mode-4 action per lane: (steps+1, B).
+def constant_throttle(flow4, states, amplitudes, steps, measure="D", point=POINT):
+    """D and the measure q along `steps` steps under a constant mode-4 action per lane: (steps+1, B) each.
 
     `flow4` must actuate mode 4 alone; `amplitudes` is (B,)."""
+    q_of = flow4.measure_fn(measure, tuple(point))
 
     @jax.jit
     def run(states, amps):
         def lane(s, amp):
+            def both(s):
+                return jnp.stack([flow4.dissipation(s), q_of(s)])
+
             def body(s, _):
                 s = flow4.step(s, amp[None])
-                return s, flow4.dissipation(s)
+                return s, both(s)
 
-            _, D = jax.lax.scan(body, s, None, length=steps)
-            return jnp.concatenate([flow4.dissipation(s)[None], D])
+            _, series = jax.lax.scan(body, s, None, length=steps)
+            return jnp.concatenate([both(s)[None], series])
 
         return jax.vmap(lane)(states, amps)
 
-    return np.asarray(run(jnp.asarray(states, flow4.cdtype), jnp.asarray(amplitudes, flow4.dtype))).T
+    series = np.asarray(run(jnp.asarray(states, flow4.cdtype), jnp.asarray(amplitudes, flow4.dtype)))
+    return series[..., 0].T, series[..., 1].T
+
+
+def constant_throttle_D(flow4, states, amplitudes, steps):
+    """D alone along the constant mode-4 action per lane: (steps+1, B)."""
+    return constant_throttle(flow4, states, amplitudes, steps)[0]
 
 
 # -- the frames of a film -------------------------------------------------------

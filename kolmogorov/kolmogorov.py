@@ -88,6 +88,12 @@ FORCING_K = 4
 MODES = (4, 5, 6, 7)  # HydroGym's actuated wavenumbers, k1..k4
 ACTION_BOUND = 0.5  # HydroGym's ±0.5; reported against, never clipped to
 OBS_SIZE = 8  # 8×8 probes, HydroGym's
+MEASURES = ("D", "peak", "point")  # what a controller's objective can be about
+# Sharpness of the smooth maximum of |ω|, per unit of vorticity. At 2 it is 0.6
+# under max|ω| on the saved starts (1.1 at worst) with the weight on ~25 grid
+# points, a vortex core's worth; at 1 it is 2.1 under, at 8 the weight is on 4.
+PEAK_BETA = 2.0
+POINT = (0.5, 0.5)  # where `point` reads ω, as fractions of the domain
 
 # Measured 2026-11-22 by kolmogorov_measure.py (plots/kolmogorov/*.json), Re 40,
 # 64², fixed numerics. DT: stable to 0.0625 (1 of 16 lanes blew up there, all
@@ -346,6 +352,44 @@ class Kolmogorov:
 
     def vorticity(self, omega_hat):
         return jnp.fft.irfft2(omega_hat, s=(self.n, self.n))
+
+    def peak_vorticity(self, omega_hat):
+        """A smooth maximum of |ω| over the grid: Σ p·|ω| with p = softmax(β|ω|).
+
+        The Boltzmann mean, not the maximum itself: its gradient is spread over
+        every point near the top rather than sitting on one that changes from
+        step to step. Never above max|ω|, and closer to it the more a few
+        points stand clear of the rest (PEAK_BETA has the numbers).
+        """
+        w = jnp.abs(self.vorticity(omega_hat)).reshape(-1)
+        return jnp.sum(jax.nn.softmax(PEAK_BETA * w) * w)
+
+    def point_basis(self, point=POINT):
+        """What ⟨·, ω̂⟩ must be taken against to read ω at `point`, (x, y) as fractions of the domain.
+
+        The Fourier sum itself, so it is ω at the point wherever the point is,
+        and equal to the grid value at a grid point.
+        """
+        x, y = (2 * np.pi * float(c) for c in point)
+        weight = np.asarray(self.weight, np.float64) * float(self.n) ** 2
+        phase = np.exp(-1j * (np.asarray(self.nx, np.float64) * x + np.asarray(self.ny, np.float64) * y))
+        return jnp.asarray(weight * phase, self.cdtype)
+
+    def point_vorticity(self, omega_hat, basis):
+        """|ω| at the point `basis` (from point_basis) reads, floored as probe_speed is."""
+        w = jnp.sum(jnp.real(jnp.conj(basis) * omega_hat))
+        return jnp.sqrt(jnp.maximum(w**2, jnp.finfo(self.dtype).tiny))
+
+    def measure_fn(self, kind="D", point=POINT):
+        """The scalar of a state an objective is about: D, the peak |ω|, or |ω| at a point."""
+        if kind == "D":
+            return self.dissipation
+        if kind == "peak":
+            return self.peak_vorticity
+        if kind == "point":
+            basis = self.point_basis(point)
+            return lambda omega_hat: self.point_vorticity(omega_hat, basis)
+        raise SystemExit(f"unknown measure {kind!r}; known: {', '.join(MEASURES)}")
 
     def probes(self, omega_hat):
         """(u, v) at the 8×8 probe points HydroGym's observation samples."""

@@ -7,6 +7,11 @@
     .venv/bin/python kolmogorov/run_kolmogorov.py -set preburst -seed 3  # from a state 1.5 T_L before a burst
     .venv/bin/python kolmogorov/run_kolmogorov.py -set preburst -seed 3 -T 8 -anim  # and an mp4 of the flow
     .venv/bin/python kolmogorov/run_kolmogorov.py -like plots/sweep_042/lane_runs/T8p0_lam10p000_seed3.json -anim
+    .venv/bin/python kolmogorov/run_kolmogorov.py -obj above           # the controller reversed: more bursts
+    .venv/bin/python kolmogorov/run_kolmogorov.py -obj max             # as much mean-square vorticity as λ buys
+    .venv/bin/python kolmogorov/run_kolmogorov.py -obj max -q peak     # the fastest-spinning spot, wherever it is
+    .venv/bin/python kolmogorov/run_kolmogorov.py -obj hold -q peak -dth 15  # hold the peak |ω| at 15
+    .venv/bin/python kolmogorov/run_kolmogorov.py -obj event -q point -te 2  # |ω| at one point, at 2 T_L
 
 Flags are run_control.py's where they mean the same thing: a lookahead window of
 -la Lyapunov times slides along a run of -T, -st steps at a time; each position trains its
@@ -16,9 +21,32 @@ Success is the fraction of time D < D* (-dth). -lam weights the effort penalty
 λ·mean‖a‖²/A_REF², A_REF = 0.5 (HydroGym's action bound, which is reported
 against but never clipped to).
 
+That is the default task, and -q and -obj change it. -q is the measure the task
+is about: D (= ν⟨ω²⟩, so the mean-square vorticity over Re), peak (a smooth
+maximum of |ω| over the grid) or point (|ω| at -pt X Y, fractions of the
+domain). -obj is what is wanted of it against q* (-dth, in the measure's
+units): below keeps it under q*, above keeps it over, max makes it as large as
+the effort penalty allows, hold keeps it at q*, and event asks for as much as
+can be had at one time, -te Lyapunov times in, and nothing before or after.
+Success is then the fraction of time on the side the objective wants (within
+-soft of q* for hold). Left out, -dth and -soft are the uncontrolled 95th
+percentile and standard deviation of the measure. Nothing bounds the action
+but λ, so a small λ under max can push the forcing until the run goes
+non-finite; the run says so when it does.
+
+Two switches, both off unless given, are for runs that drive the flow far from
+its uncontrolled state. -gc G clips the norm of each window's gradient at G
+before Adam sees it: a few gradients orders of magnitude over the rest
+otherwise leave Adam all but still for the next thousand iterations (the level
+is the task's own; -v and the saved history show the norms). -os C has the law
+read C·tanh(o/C) of its scaled observation o, which is o itself while the flow
+is as it is uncontrolled (|o| of a few) and never past ±C, so the law's output
+stops growing with the flow's energy.
+
 The figure sets the run beside the same start uncontrolled and beside the
 constant mode-4 throttle at the run's own mean ‖a‖², the baseline any feedback
-law has to beat.
+law has to beat: forcing turned down for below, up for the objectives that
+raise q.
 
 Starts are a saved set indexed by -seed: random attractor states by default
 (kolmogorov_measure.py starts), or with -set preburst states ~1.5 T_L before
@@ -44,18 +72,27 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from kolmogorov import LYAPUNOV_TIME, STARTS_DIR, Kolmogorov, check_seeds, load_starts
+from kolmogorov import LYAPUNOV_TIME, MEASURES, STARTS_DIR, Kolmogorov, check_seeds, load_starts
 from kolmogorov_training import (
     DEFAULT_CHUNK,
     KBY_NAME,
     KPARAMS,
+    OBJECTIVES,
     Controller,
-    constant_throttle_D,
+    constant_throttle,
     controlled_frames,
+    event_step,
     kdefaults,
+    krelevant,
     kstem,
     lane_metrics,
+    measure_defaults,
+    measure_statistics,
+    series_metrics,
+    star,
+    success_label,
     throttle_amplitude,
+    throttle_sign,
     train_receding_horizon,
     uncontrolled_frames,
 )
@@ -89,6 +126,8 @@ def main(argv=None):
     like = argparse.ArgumentParser(add_help=False)
     like.add_argument("-like", "--like")
     like = like.parse_known_args(argv)[0].like
+    # -dth and -soft follow the measure unless given, or unless a saved run says what they were
+    d["threshold"] = d["softness"] = None
     if like:
         d.update(like_defaults(like))
     parser.add_argument("-like", "--like", metavar="JSON",
@@ -100,8 +139,23 @@ def main(argv=None):
     parser.add_argument("-st", "--stride", type=int, default=d["stride"], help="steps between windows")
     parser.add_argument("-i", "--iters", type=int, default=d["iters"])
     parser.add_argument("-lam", "--effort_weight", type=float, default=d["effort_weight"])
-    parser.add_argument("-dth", "--threshold", type=float, default=d["threshold"], help="D*")
-    parser.add_argument("-soft", "--softness", type=float, default=d["softness"])
+    parser.add_argument("-dth", "--threshold", type=float, default=d["threshold"],
+                        help="q*, in the measure's units (default: 0.2 for D, else the uncontrolled 95th percentile)")
+    parser.add_argument("-soft", "--softness", type=float, default=d["softness"],
+                        help="width of the soft step, the scale of max and event, the band of hold "
+                             "(default: 0.04 for D, else the uncontrolled standard deviation)")
+    parser.add_argument("-q", "--measure", default=d["measure"], choices=MEASURES,
+                        help="what the task is about: D, the peak |ω|, or |ω| at -pt (default: %(default)s)")
+    parser.add_argument("-obj", "--objective", default=d["objective"], choices=OBJECTIVES,
+                        help="what is wanted of it against q* (default: %(default)s)")
+    parser.add_argument("-te", "--event", type=float, default=d["event"],
+                        help="when -obj event wants its q, in Lyapunov times (default: %(default)s)")
+    parser.add_argument("-gc", "--grad_clip", type=float, default=d["grad_clip"],
+                        help="clip each window gradient's norm at this before Adam; 0 for no clip (default: %(default)s)")
+    parser.add_argument("-os", "--obs_sat", type=float, default=d["obs_sat"],
+                        help="the law reads C·tanh(o/C) of its scaled observation; 0 for o itself (default: %(default)s)")
+    parser.add_argument("-pt", "--point", type=float, nargs=2, default=list(d["point"]), metavar=("X", "Y"),
+                        help="where -q point reads ω, as fractions of the domain (default: 0.5 0.5)")
     parser.add_argument("-re", "--re", type=float, default=d["re"])
     parser.add_argument("-modes", "--modes", type=int, nargs="+", default=list(d["modes"]))
     parser.add_argument("-obs", "--obs", default=d["obs"], choices=("speed", "uv", "modes"))
@@ -123,20 +177,34 @@ def main(argv=None):
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
 
+    if args.threshold is None or args.softness is None:
+        q_star, soft = measure_defaults(args.measure, tuple(args.point), args.re)
+        args.threshold = q_star if args.threshold is None else args.threshold
+        args.softness = soft if args.softness is None else args.softness
+    if args.objective == "event" and not 0 < args.event <= args.duration:
+        raise SystemExit(f"-te {args.event:g} must fall inside the run (-T {args.duration:g})")
     values = {p.name: getattr(args, p.name) for p in KPARAMS}
     values["modes"] = tuple(args.modes)
+    values["point"] = tuple(args.point)
     if args.animate and (args.frame_every < 1 or args.stride % args.frame_every):
         raise SystemExit(f"-fe {args.frame_every} must divide the stride (-st {args.stride}): "
                          "the frames inside a window are played back a whole number to the stride")
     dtype = jnp.float64 if args.fp64 else jnp.float32
     flow = Kolmogorov(re=args.re, modes=values["modes"], dtype=dtype)
     ctrl = Controller(flow, window=args.lookahead, stride=args.stride, iters=args.iters,
-                      chunk=None if args.chunk == 0 else args.chunk, obs=args.obs)
+                      chunk=None if args.chunk == 0 else args.chunk, obs=args.obs,
+                      measure=args.measure, objective=args.objective, point=values["point"],
+                      obs_sat=args.obs_sat)
     starts = load_starts(flow.re, flow.n, args.start_set)
     check_seeds([args.seed], len(starts["omega_hat"]), args.start_set)
     start = jnp.asarray(starts["omega_hat"][args.seed], flow.cdtype)
     print(f"{flow.describe()}; start {args.seed}; window {ctrl.seg} steps (K={ctrl.K}×M={ctrl.M}), "
           f"stride {ctrl.stride}, iters {ctrl.iters}")
+    if (args.measure, args.objective) != ("D", "below"):
+        mean, std, q95 = measure_statistics(args.measure, values["point"], args.re)
+        print(f"objective {args.objective} of {args.measure}: success is time with {success_label(values)}, "
+              f"{star(values)} {args.threshold:g}, softness {args.softness:g}; uncontrolled {args.measure} is "
+              f"{mean:.3g} ± {std:.2g}, 95th percentile {q95:.3g}")
 
     init = None
     if args.zero:
@@ -153,6 +221,7 @@ def main(argv=None):
         learning_rate=0.0 if args.zero else args.learning_rate,
         effort_weight=args.effort_weight, threshold=args.threshold, softness=args.softness,
         init=init, key=jax.random.PRNGKey(args.seed), snap_every=snap_every, verbose=args.verbose,
+        event=args.event, grad_clip=args.grad_clip,
     )
     elapsed = time.time() - t0
     lane = run.lane(0)
@@ -162,8 +231,10 @@ def main(argv=None):
     if run.dead[0] >= 0:
         print(f"the run went non-finite in window {run.dead[0] + 1}")
 
-    U = ctrl.uncontrolled(start[None], steps)[:, 0]
-    m = lane_metrics(lane.D[:, 0], lane.a[:-1, 0], args.threshold, flow.dt, U)
+    U, Uq = (x[:, 0] for x in ctrl.free_series(start[None], steps))
+    how = dict(objective=args.objective, softness=args.softness, event_step=event_step(values, ctrl))
+    m = lane_metrics(lane.D[:, 0], lane.a[:-1, 0], args.threshold, flow.dt, U, q=lane.q[:, 0],
+                     uncontrolled_q=Uq, **how)
 
     if args.zero:
         # not bit-equal: the two are compiled differently, and chaos grows the
@@ -182,13 +253,12 @@ def main(argv=None):
 
     throttle = None
     if not args.zero and m["mean_a2"] > 0:
-        amp = throttle_amplitude(m["mean_a2"])
+        amp = throttle_amplitude(m["mean_a2"], throttle_sign(args.objective, args.threshold, m["uncontrolled_mean_q"]))
         f4 = Kolmogorov(re=args.re, modes=(4,), dtype=dtype)
-        Dt = constant_throttle_D(f4, start[None], [amp], steps)[:, 0]
-        throttle = (Dt, amp)
+        Dt, qt = (x[:, 0] for x in constant_throttle(f4, start[None], [amp], steps, args.measure, values["point"]))
+        throttle = (Dt, amp, qt)
         m["throttle_amplitude"] = amp
-        m["throttle_success"] = float(np.mean(Dt[1:] < args.threshold))
-        m["throttle_mean_D"] = float(np.mean(Dt[1:]))
+        m.update(series_metrics(Dt, args.threshold, flow.dt, qt, prefix="throttle_", **how))
 
     frames = None
     if args.animate:
@@ -211,21 +281,22 @@ def main(argv=None):
     from kolmogorov_figures import animate_run, plot_run_summary
 
     path, _ = plot_run_summary(flow, lane, values, U, throttle=throttle, snaps=snaps, save=args.save,
-                               out_dir=args.out_dir)
+                               out_dir=args.out_dir, uncontrolled_q=Uq)
     if frames:
         animate_run(flow, lane, values, U, frames[0], frames[1], args.frame_every, throttle=throttle,
-                    fps=args.fps, out_dir=args.out_dir)
+                    fps=args.fps, out_dir=args.out_dir, uncontrolled_q=Uq)
     m.update({"seconds": elapsed, "windows": int(run.windows[0]), "dead": int(run.dead[0])})
     print("  " + "  ".join(f"{k} {v:.4f}" if isinstance(v, float) else f"{k} {v}" for k, v in m.items()))
 
     if args.save:
         os.makedirs(args.out_dir, exist_ok=True)
-        stem = kstem(values, [p.name for p in KPARAMS])
+        stem = kstem(values, krelevant(values))
         with open(os.path.join(args.out_dir, stem + ".json"), "w") as f:
             json.dump({"values": {k: list(v) if isinstance(v, tuple) else v for k, v in values.items()},
                        "metrics": m, "zero": args.zero, "flow": flow.describe()}, f, indent=2)
         np.savez_compressed(os.path.join(args.out_dir, stem + ".npz"), D=lane.D[:, 0], a=lane.a[:, 0],
-                            U=U, W=lane.W[:, 0], b=lane.b[:, 0], history=lane.history[:, 0])
+                            U=U, W=lane.W[:, 0], b=lane.b[:, 0], history=lane.history[:, 0],
+                            q=lane.q[:, 0], Uq=Uq)
     return run, m
 
 
