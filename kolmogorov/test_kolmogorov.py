@@ -11,6 +11,8 @@ closed forms, with tolerances set by the time step, not by taste.
 Comparisons that must be exact run in float64.
 """
 
+import os
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -681,6 +683,148 @@ def test_baselines_carry_the_measure():
     assert _close(Dt, D, 1e-12) and _close(qt, q, 1e-12)  # no throttle is no control
     up, _ = constant_throttle(f4, starts, [0.5], 10)
     assert up[-1, 0] > D[-1, 0] and np.array_equal(up, constant_throttle_D(f4, starts, [0.5], 10))
+
+
+def test_the_flat_baseline_holds_the_runs_mean_action():
+    from kolmogorov_training import constant_action, constant_throttle, flat_actions, series_metrics
+
+    flow, c, starts, _ = _task("peak", "max")
+    D, q = c.free_series(starts, 10)
+    m = flow.num_modes
+    # no action on every mode is no control, D and the measure both
+    Dz, qz = constant_action(flow, starts, np.zeros((1, m)), 10, "peak")
+    assert _close(Dz, D, 1e-12) and _close(qz, q, 1e-12)
+    # on a flow of mode 4 alone it is the throttle exactly
+    f4 = Kolmogorov(modes=(4,), dtype=F64)
+    Da, qa = constant_action(f4, starts, [[0.3]], 10, "peak")
+    Dt, qt = constant_throttle(f4, starts, [0.3], 10, "peak")
+    assert np.array_equal(Da, Dt) and np.array_equal(qa, qt)
+    # lanes are their own: two actions in one batch are each the action alone
+    two = np.array([[0.2] + [0.0] * (m - 1), [0.0] * (m - 1) + [-0.2]])
+    Db, _ = constant_action(flow, np.repeat(np.asarray(starts), 2, axis=0), two, 10)
+    for j in range(2):
+        assert _close(Db[:, j], constant_action(flow, starts, two[j : j + 1], 10)[0][:, 0], 1e-12)
+
+    # ā is each mode's mean with its sign, rows past a blow-up left out; the second is it at the run's effort
+    a = np.array([[0.1, -0.3], [0.3, -0.1], [np.nan, np.nan]])
+    abar, eq = flat_actions(a, 0.5)
+    assert np.allclose(abar, [0.2, -0.2]) and abs(float(np.sum(eq**2)) - 0.5) < 1e-12
+    assert np.allclose(eq / np.linalg.norm(eq), abar / np.linalg.norm(abar))
+    assert float(np.sum(abar**2)) <= float(np.mean(np.sum(a[:2] ** 2, axis=1)))  # never more effort than the run
+    abar, eq = flat_actions(np.array([[0.1], [-0.1]]), 0.01)
+    assert np.all(abar == 0) and np.all(eq == 0)  # no mean, no direction to scale
+
+    # a baseline that blew up says so
+    blown = np.array([0.1, 0.2, np.inf])
+    assert series_metrics(blown, 0.2, 0.01)["dead"] == 1 and series_metrics(D[:, 0], 0.2, 0.01)["dead"] == 0
+
+
+def test_a_resumed_run_is_one_run():
+    """Stopped half way and carried on, beside a lane starting afresh, a lane is the run straight through."""
+    from kolmogorov_training import resume_point
+
+    flow, c, starts, params = _setup(batch=2, stride=5)
+    full = _run(c, starts, params, 2 * TINY)
+    half = _run(c, starts, params, TINY)
+    assert half.windows.tolist() == [4, 4] and full.windows.tolist() == [8, 8]
+    on = _run(c, starts, params, 2 * TINY, resume=[resume_point(half.lane(0)), None])
+    for name in ("D", "q", "W", "b", "history", "end"):
+        assert _close(getattr(on, name), getattr(full, name), 1e-10), name
+    assert _close(on.a[:-1], full.a[:-1], 1e-10) and np.isnan(on.a[-1]).all()  # the last state's action is never applied
+    for part in ("m", "v"):
+        for k in ("W", "b"):
+            assert _close(on.adam[part][k], full.adam[part][k], 1e-10), (part, k)
+    assert on.adam["count"].tolist() == full.adam["count"].tolist() == [8 * c.iters] * 2
+    # each lane's own end, not where the batch's last window left it
+    shorter = _run(c, starts, params, [TINY, 2 * TINY])
+    assert _close(shorter.end[0], half.end[0], 1e-10) and _close(shorter.end[1], full.end[1], 1e-10)
+    bad = dict(resume_point(half.lane(0)), steps=7)
+    try:
+        _run(c, starts, params, 2 * TINY, resume=[bad, None])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a resume part way into a stride must be refused")
+
+
+def test_a_saved_lane_is_found_read_and_carried_on():
+    """A sweep's saved lane: found by its key, read back whole for a shorter run, carried on for a longer one."""
+    import tempfile
+
+    from kolmogorov_training import kdefaults
+    from sweep_kolmogorov import LaneCache, _load_lane, lane_key, lane_state_arrays, save_lane_run
+
+    flow, c, starts, params = _setup(batch=1, stride=5)
+    full = _run(c, starts, params, 2 * TINY)
+    half = _run(c, starts, params, TINY).lane(0)
+    steps = int(half.steps[0])
+    point = dict(kdefaults(), seed=0, duration=TINY, threshold=KNOBS["dstar"], softness=KNOBS["soft"])
+    key = lane_key(point, True, 10, "test")
+    with tempfile.TemporaryDirectory() as root:
+        lane_dir = os.path.join(root, "plots", "sweep_999", "lane_runs")
+        os.makedirs(lane_dir)
+        U = half.D[:, 0]
+        save_lane_run(lane_dir, ["seed"], flow, half.cut(steps), point, {}, U, U, 0.0, U, U,
+                      cache={"key": key, "code": "test", "steps": steps, "windows": int(half.windows[0]),
+                             "dead": int(half.dead[0])},
+                      state=lane_state_arrays(half))
+        cache = LaneCache(root)
+        assert len(cache) == 1 and cache.lookup("another lane", steps, c.stride) == (None, None)
+        kind, entry = cache.lookup(key, steps - c.stride, c.stride)
+        assert kind == "hit" and entry["resumable"]
+        back = _load_lane(entry, c, flow)
+        for name in ("D", "q", "a", "W", "history", "end"):
+            assert np.array_equal(getattr(back, name), getattr(half, name), equal_nan=True), name
+        kind, entry = cache.lookup(key, 2 * steps, c.stride)
+        assert kind == "resume"
+        from kolmogorov_training import resume_point
+        on = _run(c, starts, params, 2 * TINY, resume=[resume_point(_load_lane(entry, c, flow))])
+        assert _close(on.D, full.D, 1e-10) and _close(on.W, full.W, 1e-10)
+
+
+def test_a_replayed_history_is_the_run_open_loop():
+    """Played back without feedback, a lane's own actions retrace its run; a constant history is the constant run."""
+    from kolmogorov_training import constant_action
+    from replay_kolmogorov import replay_actions
+
+    flow, c, starts, params = _setup(batch=2, stride=5)
+    run = _run(c, starts, params, TINY)
+    steps = int(run.steps[0])
+    D, q = replay_actions(flow, starts, run.a[:steps])
+    assert D.shape == (steps + 1, 2)
+    assert _close(D, run.D[: steps + 1], 1e-9) and _close(q, run.q[: steps + 1], 1e-9)
+    amp = np.array([[0.3, -0.1, 0.0, 0.2], [-0.2, 0.0, 0.1, 0.0]])
+    Dc, _ = constant_action(flow, starts, amp, steps)
+    Dr, _ = replay_actions(flow, starts, np.broadcast_to(amp, (steps, 2, 4)))
+    assert _close(Dr, Dc, 1e-12)
+
+
+def test_a_runs_own_laws_frozen_retrace_it():
+    """Each window's law applied for its stride, never retrained, retraces the run; a zero nudge changes nothing."""
+    from transfer_kolmogorov import frozen_laws, nudge
+
+    flow, c, starts, params = _setup(batch=2, stride=5)
+    run = _run(c, starts, params, TINY)
+    steps = int(run.steps[0])
+    windows = steps // c.stride
+    D, q = frozen_laws(c, starts, run.W[:windows], run.b[:windows])
+    assert D.shape == (steps + 1, 2)
+    assert _close(D, run.D[: steps + 1], 1e-9) and _close(q, run.q[: steps + 1], 1e-9)
+    assert np.array_equal(nudge(flow, starts, 0.0), np.asarray(starts))
+    moved = nudge(flow, starts, 1e-6)
+    rel = np.linalg.norm(moved - np.asarray(starts)) / np.linalg.norm(np.asarray(starts))
+    assert 1e-7 < rel < 1e-5 and abs(moved[:, 0, 0] - np.asarray(starts)[:, 0, 0]).max() < 1e-9
+
+
+def test_the_time_step_is_a_parameter():
+    """-dt sets the flow's step; a Lyapunov time is then 8/dt steps, for the window and the run alike."""
+    from kolmogorov import DT
+    from kolmogorov_training import KBY_NAME, duration_steps, kdefaults
+
+    assert kdefaults()["dt"] == DT == 0.01 and not KBY_NAME["dt"].batchable
+    for dt, per in ((0.01, 800), (0.02, 400)):
+        c = Controller(Kolmogorov(dt=dt, dtype=F64), window=1.5, stride=25, chunk=20)
+        assert c.seg == int(1.5 * per) and duration_steps(25, c.window, c.seg) == 25 * per
 
 
 def test_success_is_on_the_objectives_side():

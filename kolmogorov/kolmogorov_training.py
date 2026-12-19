@@ -64,7 +64,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from kolmogorov import LYAPUNOV_TIME, MEASURES, N, POINT, RE, Kolmogorov, load_starts
+from kolmogorov import DT, LYAPUNOV_TIME, MEASURES, N, POINT, RE, Kolmogorov, load_starts
 
 DEFAULT_ITERS = 3
 DEFAULT_STRIDE = 50  # steps: T_L/16 at dt = 0.01
@@ -389,6 +389,8 @@ class KolmogorovRun(NamedTuple):
     init_b: Optional[np.ndarray] = None
     end: Optional[np.ndarray] = None  # (B, n, n//2+1), state after the last window's stride
     q: Optional[np.ndarray] = None  # (steps+1, B)
+    # Adam's state at each lane's last window, as `end` is the flow's: {"m": {"W", "b"}, "v": {...}, "count"}, lane axis first
+    adam: Optional[dict] = None
 
     def series(self):
         return self.D if self.q is None else self.q
@@ -411,6 +413,7 @@ class KolmogorovRun(NamedTuple):
             init_b=None if self.init_b is None else self.init_b[i : i + 1],
             end=None if self.end is None else self.end[i : i + 1],
             q=None if self.q is None else self.q[: steps + 1, i : i + 1],
+            adam=None if self.adam is None else jax.tree_util.tree_map(lambda x: x[i : i + 1], self.adam),
         )
 
     def cut(self, steps):
@@ -434,6 +437,8 @@ class KolmogorovRun(NamedTuple):
             snap_windows=None if self.snap_windows is None else self.snap_windows[keep],
             end=None,
             q=None if self.q is None else self.q[: steps + 1],
+            # a cut ends where no window ended unless it is the whole run: no state to go on from
+            adam=None,
         )
 
 
@@ -455,6 +460,7 @@ def train_receding_horizon(
     verbose=False,
     event=DEFAULT_EVENT,
     grad_clip=DEFAULT_GRAD_CLIP,
+    resume=None,
 ):
     """A window sliding along `duration` Lyapunov times, a law per position.
 
@@ -466,6 +472,18 @@ def train_receding_horizon(
     Lyapunov times from the start; no other objective reads it. A lane that runs out of windows first sits out the rest with a
     learning rate of zero, which leaves its law exactly where it was.
     `init` is {"W": (B, m, o), "b": (B, m)}; drawn from `key` when not given.
+
+    `resume` takes lanes up where an earlier run of them stopped: a list of B
+    entries, None for a lane that starts afresh, else a dict of that earlier
+    run's lane (resume_point gives one): `steps` (a whole number of strides,
+    short of this run's), `state` (ω̂ after them), `W`, `b`, `adam` (Adam's
+    state then), `dead`, and its `D`, `q`, `a`, `laws_W`, `laws_b` and
+    `history` so far, which the returned run starts with. The lane's start in
+    `starts` and its `init` are then unused. Lanes may resume from different
+    points; the run then takes as many windows as the farthest-behind needs.
+    Resumed, a lane is what one run of it to the full duration gives, to
+    roundoff (a batch of other lanes compiles differently). Not with
+    `snap_every`.
     """
     c = controller
     flow = c.flow
@@ -512,48 +530,104 @@ def train_receding_horizon(
     history = np.empty((n * c.iters, batch, 4))
     dead = np.full(batch, -1)
     snaps, snap_windows = [], []
-    report_every = max(1, n // 20)
 
-    for k in range(n):
-        offset = k * c.stride
+    # where each lane starts: window 0, or where the run it resumes stopped
+    first = np.zeros(batch, int)
+    if resume is not None:
+        if len(resume) != batch:
+            raise ValueError(f"resume has {len(resume)} entries for {batch} lanes")
+        if snap_every and any(r is not None for r in resume):
+            raise ValueError("a resumed lane has no states for the windows before it: no snapshots with resume")
+        states, params, adam = np.array(states), {k: np.array(v) for k, v in params.items()}, \
+            jax.tree_util.tree_map(np.array, adam)
+        for i, r in enumerate(resume):
+            if r is None:
+                continue
+            done = int(r["steps"])
+            if done % c.stride or not 0 < done < totals[i]:
+                raise ValueError(f"lane {i} resumes at step {done}: it must be a whole number of strides "
+                                 f"({c.stride}) and short of the run's {totals[i]}")
+            k0 = done // c.stride
+            first[i] = k0
+            states[i] = r["state"]
+            params["W"][i], params["b"][i] = r["W"], r["b"]
+            for part in ("m", "v"):
+                for name in ("W", "b"):
+                    adam[part][name][i] = r["adam"][part][name]
+            adam["count"][i] = r["adam"]["count"]
+            D[: done + 1, i], q[: done + 1, i], a[:done, i] = r["D"][: done + 1], r["q"][: done + 1], r["a"][:done]
+            laws_W[:k0, i], laws_b[:k0, i] = r["laws_W"][:k0], r["laws_b"][:k0]
+            history[: k0 * c.iters, i] = r["history"][: k0 * c.iters]
+            dead[i] = int(r["dead"])
+        states = jnp.asarray(states, flow.cdtype)
+        params = {k: jnp.asarray(v, rdt) for k, v in params.items()}
+        adam = {"m": {k: jnp.asarray(v, rdt) for k, v in adam["m"].items()},
+                "v": {k: jnp.asarray(v, rdt) for k, v in adam["v"].items()},
+                "count": jnp.asarray(adam["count"], jnp.int32)}
+    steps_left = int((windows - first).max())
+    report_every = max(1, steps_left // 20)
+    lanes = np.arange(batch)
+    end_states = np.array(states)
+    end_adam = jax.tree_util.tree_map(np.array, adam)
+
+    for j in range(steps_left):
+        k = first + j  # each lane's own window
+        offsets = k * c.stride
         live = (k < windows) & (dead < 0)
-        if snap_every and k % snap_every == 0:
+        if snap_every and j % snap_every == 0:
             snaps.append(np.asarray(states))
-            snap_windows.append(k)
+            snap_windows.append(j)
 
         if reset:
             adam = adam_reset(adam, jnp.ones(batch, bool))
 
         states, params, adam, hist, d, meas, act = c.window_update(
             states, params, adam, jnp.asarray(np.where(live, lr, 0.0), rdt), lam, dstar, soft,
-            jnp.asarray(event_steps - offset, jnp.int32), clip,
+            jnp.asarray(event_steps - offsets, jnp.int32), clip,
         )
 
-        laws_W[k], laws_b[k] = np.asarray(params["W"]), np.asarray(params["b"])
-        history[k * c.iters : (k + 1) * c.iters] = np.moveaxis(np.asarray(hist), 0, 1)
+        inside = k < n
+        W_now, b_now = np.asarray(params["W"]), np.asarray(params["b"])
+        laws_W[k[inside], lanes[inside]], laws_b[k[inside], lanes[inside]] = W_now[inside], b_now[inside]
+        hist = np.moveaxis(np.asarray(hist), 0, 1)  # (iters, B, 4)
+        for i in np.flatnonzero(inside):
+            history[k[i] * c.iters : (k[i] + 1) * c.iters, i] = hist[:, i]
         d, meas, act = np.asarray(d), np.asarray(meas), np.asarray(act)  # (B, stride) twice, (B, stride, m)
 
         for i in np.flatnonzero(k < windows):
-            length = min(c.stride, totals[i] - offset)
-            D[offset + 1 : offset + length + 1, i] = d[i, :length]
-            q[offset + 1 : offset + length + 1, i] = meas[i, :length]
-            a[offset : offset + length, i] = act[i, :length]
+            length = min(c.stride, totals[i] - offsets[i])
+            D[offsets[i] + 1 : offsets[i] + length + 1, i] = d[i, :length]
+            q[offsets[i] + 1 : offsets[i] + length + 1, i] = meas[i, :length]
+            a[offsets[i] : offsets[i] + length, i] = act[i, :length]
 
-        finite = np.isfinite(d).all(1) & np.isfinite(meas).all(1) & np.isfinite(laws_W[k]).all((1, 2))
-        newly = (dead < 0) & ~finite
-        dead[newly] = k
+        # a lane's own end: its flow and Adam after its last window, before it sits the rest out
+        last = k == windows - 1
+        if last.any():
+            now = np.asarray(states)
+            end_states[last] = now[last]
+            adam_now = jax.tree_util.tree_map(np.asarray, adam)
+            for part in ("m", "v"):
+                for name in ("W", "b"):
+                    end_adam[part][name][last] = adam_now[part][name][last]
+            end_adam["count"][last] = adam_now["count"][last]
+
+        finite = np.isfinite(d).all(1) & np.isfinite(meas).all(1) & np.isfinite(W_now).all((1, 2))
+        newly = (dead < 0) & ~finite & (k < windows)
+        dead[newly] = k[newly]
         if verbose and newly.any():
-            print(f"window {k + 1}: lane(s) {np.flatnonzero(newly).tolist()} went non-finite; frozen")
+            print(f"window {j + 1}: lane(s) {np.flatnonzero(newly).tolist()} went non-finite; frozen")
 
-        if verbose and (k % report_every == 0 or k == n - 1):
-            first, last = history[k * c.iters, :, 0], history[(k + 1) * c.iters - 1, :, 0]
-            ok = live & finite
+        if verbose and (j % report_every == 0 or j == steps_left - 1):
+            rows = np.flatnonzero(live)
+            firsts = np.array([history[k[i] * c.iters, i, 0] for i in rows])
+            lasts = np.array([history[(k[i] + 1) * c.iters - 1, i, 0] for i in rows])
+            ok = finite[rows]
             print(
-                f"window {k + 1:4d}/{n}  {ok.sum()} lane(s) live  "
-                f"loss {np.nanmean(first[ok]) if ok.any() else np.nan:.4f} -> "
-                f"{np.nanmean(last[ok]) if ok.any() else np.nan:.4f}  "
-                f"D {np.nanmean(d[ok]) if ok.any() else np.nan:.4f}  "
-                f"|a| {np.nanmean(np.linalg.norm(act[ok], axis=-1)) if ok.any() else np.nan:.3f}",
+                f"window {j + 1:4d}/{steps_left}  {ok.sum()} lane(s) live  "
+                f"loss {np.nanmean(firsts[ok]) if ok.any() else np.nan:.4f} -> "
+                f"{np.nanmean(lasts[ok]) if ok.any() else np.nan:.4f}  "
+                f"D {np.nanmean(d[rows][ok]) if ok.any() else np.nan:.4f}  "
+                f"|a| {np.nanmean(np.linalg.norm(act[rows][ok], axis=-1)) if ok.any() else np.nan:.3f}",
                 flush=True,
             )
 
@@ -574,9 +648,37 @@ def train_receding_horizon(
         snap_windows=np.array(snap_windows) if snaps else None,
         init_W=init_W,
         init_b=init_b,
-        end=np.asarray(states),
+        end=end_states,
         q=q,
+        adam=end_adam,
     )
+
+
+def resume_point(lane):
+    """What train_receding_horizon's `resume` takes to carry on one single-lane run from its end.
+
+    `lane` is a KolmogorovRun of one lane that ended where its last window
+    did (a run's own lane, not a cut short of it), with its `end` and `adam`.
+    """
+    if lane.end is None or lane.adam is None:
+        raise ValueError("the lane has no end state to go on from: a cut short of its run, or a run from before resume")
+    steps, k = int(lane.steps[0]), int(lane.windows[0])
+    if steps != k * lane.stride:
+        raise ValueError(f"the lane ends at step {steps}, inside its last window: only a whole number of strides resumes")
+    return {
+        "steps": steps,
+        "state": np.asarray(lane.end[0]),
+        "W": np.asarray(lane.W[k - 1, 0]),
+        "b": np.asarray(lane.b[k - 1, 0]),
+        "adam": jax.tree_util.tree_map(lambda x: np.asarray(x[0]), lane.adam),
+        "dead": int(lane.dead[0]),
+        "D": np.asarray(lane.D[:, 0]),
+        "q": np.asarray(lane.series()[:, 0]),
+        "a": np.asarray(lane.a[:, 0]),
+        "laws_W": np.asarray(lane.W[:k, 0]),
+        "laws_b": np.asarray(lane.b[:k, 0]),
+        "history": np.asarray(lane.history[: k * lane.iters, 0]),
+    }
 
 
 def train_receding_prefixes(controller, starts, durations, **kwargs):
@@ -746,6 +848,9 @@ KPARAMS = (
     Param("modes", "modes", "-modes", "actuated modes k", (4, 5, 6, 7), _parse_modes,
           lambda v: "".join(str(k) for k in v), show=lambda v: ",".join(str(k) for k in v)),
     Param("re", "re", "-re", "Reynolds number", 40.0, float, _decimal(0)),
+    # the integrator's step in time units; a Lyapunov time is 8/dt steps, and the stride is in steps,
+    # so halve -st with a doubled -dt to re-plan as often (dt 0.02: kolmogorov-plan.md, "A larger time step")
+    Param("dt", "dt", "-dt", "time step (time units)", DT, float, _decimal(4)),
     Param("obs", "obs", "-obs", "observation", "speed", str, str),
     # which saved set -seed indexes: random attractor states, or states ~1.5 T_L
     # before an uncontrolled burst (kolmogorov_measure.py preburst)
@@ -773,7 +878,13 @@ KRESULTS = ("success", "burst_rate", "mean_abs_a", "mean_a2", "frac_over_bound",
             "throttle_amplitude", "throttle_success", "throttle_burst_rate", "throttle_mean_D", "dead",
             "mean_q", "max_q", "q_event", "uncontrolled_mean_q", "uncontrolled_max_q", "uncontrolled_q_event",
             "throttle_mean_q", "throttle_max_q", "throttle_q_event",
-            "reach", "final_q", "uncontrolled_reach", "uncontrolled_final_q", "throttle_reach", "throttle_final_q")
+            "reach", "final_q", "uncontrolled_reach", "uncontrolled_final_q", "throttle_reach", "throttle_final_q",
+            "throttle_dead",
+            # the flat baseline: the run's own mean action ā held from the start, as it is and at the run's ‖a‖²
+            "flat_mean_a2", "flat_success", "flat_burst_rate", "flat_mean_D", "flat_mean_q", "flat_max_q",
+            "flat_final_q", "flat_dead",
+            "flat_eq_success", "flat_eq_burst_rate", "flat_eq_mean_D", "flat_eq_mean_q", "flat_eq_max_q",
+            "flat_eq_final_q", "flat_eq_dead")
 
 
 def kresolve(name):
@@ -898,6 +1009,8 @@ def series_metrics(D, threshold, dt, q=None, objective="below", softness=None, e
         "max_q": float(np.nanmax(q[1:])),
         "reach": float(reach_time(q, threshold, dt, objective, softness)[0]),
         "final_q": float(q[-1, 0]),
+        # a baseline that blew up: its other columns are of the run up to then, or meaningless
+        "dead": int(not (np.isfinite(D).all() and np.isfinite(q).all())),
     }
     if event_step is not None and event_step < len(q):
         out["q_event"] = float(q[event_step, 0])
@@ -915,6 +1028,7 @@ def lane_metrics(lane_D, lane_a, threshold, dt, uncontrolled_D=None, throttle_D=
     eff = effort_summary(lane_a.reshape(-1, 1, lane_a.shape[-1]))
     how = dict(objective=objective, softness=softness, event_step=event_step)
     own = series_metrics(lane_D, threshold, dt, q, **how)
+    own.pop("dead")  # the run's own is the window it went non-finite in, which the trainer knows
     out = {
         "success": own.pop("success"),
         "burst_rate": own.pop("burst_rate"),
@@ -939,29 +1053,53 @@ def throttle_amplitude(mean_a2, sign=-1.0):
     return float(sign) * float(np.sqrt(max(mean_a2, 0.0)))
 
 
-def constant_throttle(flow4, states, amplitudes, steps, measure="D", point=POINT):
-    """D and the measure q along `steps` steps under a constant mode-4 action per lane: (steps+1, B) each.
+def constant_action(flow, states, actions, steps, measure="D", point=POINT):
+    """D and the measure q along `steps` steps under a constant action per lane: (steps+1, B) each.
 
-    `flow4` must actuate mode 4 alone; `amplitudes` is (B,)."""
-    q_of = flow4.measure_fn(measure, tuple(point))
+    `actions` is (B, m), one amplitude for each mode `flow` actuates."""
+    q_of = flow.measure_fn(measure, tuple(point))
 
     @jax.jit
-    def run(states, amps):
-        def lane(s, amp):
+    def run(states, actions):
+        def lane(s, a):
             def both(s):
-                return jnp.stack([flow4.dissipation(s), q_of(s)])
+                return jnp.stack([flow.dissipation(s), q_of(s)])
 
             def body(s, _):
-                s = flow4.step(s, amp[None])
+                s = flow.step(s, a)
                 return s, both(s)
 
             _, series = jax.lax.scan(body, s, None, length=steps)
             return jnp.concatenate([both(s)[None], series])
 
-        return jax.vmap(lane)(states, amps)
+        return jax.vmap(lane)(states, actions)
 
-    series = np.asarray(run(jnp.asarray(states, flow4.cdtype), jnp.asarray(amplitudes, flow4.dtype)))
+    actions = jnp.asarray(np.asarray(actions, dtype=float).reshape(len(states), flow.num_modes), flow.dtype)
+    series = np.asarray(run(jnp.asarray(states, flow.cdtype), actions))
     return series[..., 0].T, series[..., 1].T
+
+
+def constant_throttle(flow4, states, amplitudes, steps, measure="D", point=POINT):
+    """D and the measure q along `steps` steps under a constant mode-4 action per lane: (steps+1, B) each.
+
+    `flow4` must actuate mode 4 alone; `amplitudes` is (B,)."""
+    return constant_action(flow4, states, np.asarray(amplitudes, dtype=float)[:, None], steps, measure, point)
+
+
+def flat_actions(a, mean_a2):
+    """The flat baseline's two constant actions for a lane: its mean action, and that at the run's effort.
+
+    `a` is (steps, m), the actions the run applied (nan rows, past a lane that
+    went non-finite, are left out). The first is ā, each mode's mean with its
+    sign; its ‖ā‖² is at most the run's mean ‖a‖². The second is ā scaled to
+    ‖ā‖² = `mean_a2`, the same effort as the run (zero when ā is).
+    """
+    a = np.asarray(a, dtype=float).reshape(-1, np.shape(a)[-1])
+    rows = np.isfinite(a).all(axis=1)
+    abar = a[rows].mean(axis=0) if rows.any() else np.zeros(a.shape[-1])
+    norm = float(np.linalg.norm(abar))
+    eq = abar * np.sqrt(max(float(mean_a2), 0.0)) / norm if norm > 0 else np.zeros_like(abar)
+    return abar, eq
 
 
 def constant_throttle_D(flow4, states, amplitudes, steps):

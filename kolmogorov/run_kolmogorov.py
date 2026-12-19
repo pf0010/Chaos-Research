@@ -57,6 +57,10 @@ The figure sets the run beside the same start uncontrolled and beside the
 constant mode-4 throttle at the run's own mean ‖a‖², the baseline any feedback
 law has to beat: forcing turned down for below and min, up for the objectives that
 raise q (and the other way about for the dye, which more forcing mixes faster).
+It also sets it beside the flat baseline: the run's own mean action ā, every
+actuated mode with its sign, held from the same start. If that does as well, the
+law's feedback adds nothing to its average push. The metrics give ā as it is
+(flat_*) and scaled to the run's mean ‖a‖² (flat_eq_*).
 
 Starts are a saved set indexed by -seed: random attractor states by default
 (kolmogorov_measure.py starts), or with -set preburst states ~1.5 T_L before
@@ -89,9 +93,11 @@ from kolmogorov_training import (
     KPARAMS,
     OBJECTIVES,
     Controller,
+    constant_action,
     constant_throttle,
     controlled_frames,
     event_step,
+    flat_actions,
     kdefaults,
     krelevant,
     kstem,
@@ -202,7 +208,7 @@ def main(argv=None):
         raise SystemExit(f"-fe {args.frame_every} must divide the stride (-st {args.stride}): "
                          "the frames inside a window are played back a whole number to the stride")
     dtype = jnp.float64 if args.fp64 else jnp.float32
-    flow = make_flow(args.measure, re=args.re, modes=values["modes"], dtype=dtype)
+    flow = make_flow(args.measure, re=args.re, dt=args.dt, modes=values["modes"], dtype=dtype)
     ctrl = Controller(flow, window=args.lookahead, stride=args.stride, iters=args.iters,
                       chunk=None if args.chunk == 0 else args.chunk, obs=args.obs,
                       measure=args.measure, objective=args.objective, point=values["point"],
@@ -270,11 +276,24 @@ def main(argv=None):
     if not args.zero and m["mean_a2"] > 0:
         amp = throttle_amplitude(m["mean_a2"], throttle_sign(args.objective, args.threshold,
                                                              m["uncontrolled_mean_q"], args.measure))
-        f4 = make_flow(args.measure, re=args.re, modes=(4,), dtype=dtype)
+        f4 = make_flow(args.measure, re=args.re, dt=args.dt, modes=(4,), dtype=dtype)
         Dt, qt = (x[:, 0] for x in constant_throttle(f4, start[None], [amp], steps, args.measure, values["point"]))
         throttle = (Dt, amp, qt)
         m["throttle_amplitude"] = amp
         m.update(series_metrics(Dt, args.threshold, flow.dt, qt, prefix="throttle_", **how))
+
+    flat = None
+    if not args.zero and m["mean_a2"] > 0:
+        # the flat baseline: this run's own mean action, held on its own modes from the same start
+        abar, eq = flat_actions(lane.a[:-1, 0], m["mean_a2"])
+        F, Fq = constant_action(flow, np.repeat(np.asarray(start)[None], 2, axis=0), np.stack([abar, eq]), steps,
+                                args.measure, values["point"])
+        m["flat_mean_a2"] = float(np.sum(abar**2))
+        m.update(series_metrics(F[:, 0], args.threshold, flow.dt, Fq[:, 0], prefix="flat_", **how))
+        m.update(series_metrics(F[:, 1], args.threshold, flow.dt, Fq[:, 1], prefix="flat_eq_", **how))
+        print("flat baseline ā = [" + ", ".join(f"{x:+.4f}" for x in abar) + f"] on modes {list(flow.modes)} "
+              f"(‖ā‖² {m['flat_mean_a2']:.4g} of the run's {m['mean_a2']:.4g}); at equal ‖a‖² ×{np.linalg.norm(eq) / max(np.linalg.norm(abar), 1e-30):.3g}")
+        flat = (F[:, 0], abar, Fq[:, 0])
 
     frames = None
     if args.animate:
@@ -297,10 +316,10 @@ def main(argv=None):
     from kolmogorov_figures import animate_run, plot_run_summary
 
     path, _ = plot_run_summary(flow, lane, values, U, throttle=throttle, snaps=snaps, save=args.save,
-                               out_dir=args.out_dir, uncontrolled_q=Uq)
+                               out_dir=args.out_dir, uncontrolled_q=Uq, flat=flat)
     if frames:
         animate_run(flow, lane, values, U, frames[0], frames[1], args.frame_every, throttle=throttle,
-                    fps=args.fps, out_dir=args.out_dir, uncontrolled_q=Uq)
+                    fps=args.fps, out_dir=args.out_dir, uncontrolled_q=Uq, flat=flat)
     m.update({"seconds": elapsed, "windows": int(run.windows[0]), "dead": int(run.dead[0])})
     print("  " + "  ".join(f"{k} {v:.4f}" if isinstance(v, float) else f"{k} {v}" for k, v in m.items()))
 

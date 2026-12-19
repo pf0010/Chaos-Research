@@ -49,6 +49,7 @@ SUCCEEDED_COLOR = "#2a9d8f"
 FAILED_COLOR = "#e76f51"
 UNCONTROLLED_COLOR = "0.35"
 THROTTLE_COLOR = "#8d6cab"
+FLAT_COLOR = "#e9a23b"
 OCCUPANCY_BIN_WIDTH = 0.05
 
 
@@ -134,7 +135,7 @@ def _save(fig, directory, name, save):
 
 
 def plot_run_summary(flow, lane, values, uncontrolled_D, throttle=None, snaps=None, save=False,
-                     out_dir=str(STARTS_DIR / "run"), name_keys=None, uncontrolled_q=None):
+                     out_dir=str(STARTS_DIR / "run"), name_keys=None, uncontrolled_q=None, flat=None):
     """One lane of a KolmogorovRun, its uncontrolled twin, and optionally the throttle.
 
     `throttle` is (D, amplitude) for the constant mode-4 action at the run's
@@ -142,6 +143,7 @@ def plot_run_summary(flow, lane, values, uncontrolled_D, throttle=None, snaps=No
     `uncontrolled_q` is the uncontrolled run's.
     `snaps` is ((times, controlled ω), (times, uncontrolled ω)) in physical
     space; of a mixing run they are the dye.
+    `flat` is (D, ā, q) for the run's own mean action held from the start.
     """
     from kolmogorov_training import lane_metrics, success
 
@@ -169,6 +171,9 @@ def plot_run_summary(flow, lane, values, uncontrolled_D, throttle=None, snaps=No
         amp = throttle[1]
         th_ok = float(success(Tq.reshape(-1, 1), dstar, objective=how["objective"], softness=how["softness"])[0])
         ax.plot(t, Tq, color=THROTTLE_COLOR, lw=1, label=f"constant a₁ = {amp:+.3f} (success {th_ok:.3f})")
+    if flat is not None:
+        fl_ok = float(success(flat[2].reshape(-1, 1), dstar, objective=how["objective"], softness=how["softness"])[0])
+        ax.plot(t, flat[2], color=FLAT_COLOR, lw=1, label=f"flat ā, ‖ā‖ = {np.linalg.norm(flat[1]):.3f} (success {fl_ok:.3f})")
     ax.plot(t, q, color=SUCCEEDED_COLOR, lw=1.4, label=f"controlled (success {m['success']:.3f})")
     _mark_task(ax, values, t, event)
     ax.set_ylabel(measure_label(values))
@@ -188,14 +193,18 @@ def plot_run_summary(flow, lane, values, uncontrolled_D, throttle=None, snaps=No
         ax.plot(t, uncontrolled_D, color=UNCONTROLLED_COLOR, lw=1, label="no control")
         if throttle is not None:
             ax.plot(t, throttle[0], color=THROTTLE_COLOR, lw=1, label="constant a₁")
+        if flat is not None:
+            ax.plot(t, flat[0], color=FLAT_COLOR, lw=1, label="flat ā")
         ax.plot(t, D, color=SUCCEEDED_COLOR, lw=1.4, label="controlled")
         ax.set_ylabel("dissipation D")
-        ax.legend(loc="upper right", fontsize=8, ncol=3)
+        ax.legend(loc="upper right", fontsize=8, ncol=4)
         ax.grid(alpha=0.25)
 
     ax = fig.add_subplot(gs[lead - 2, :], sharex=fig.axes[0])
     for j, k in enumerate(flow.modes):
-        ax.plot(t, a[:, j], lw=1, label=f"a (k={k})")
+        line = ax.plot(t, a[:, j], lw=1, label=f"a (k={k})")[0]
+        if flat is not None:
+            ax.axhline(flat[1][j], color=line.get_color(), ls="--", lw=0.8)
     for s in (-1, 1):
         ax.axhline(s * ACTION_BOUND, color="gray", ls=":", lw=1)
     ax.set_ylabel("action")
@@ -237,11 +246,12 @@ def plot_run_summary(flow, lane, values, uncontrolled_D, throttle=None, snaps=No
 
 
 def animate_run(flow, lane, values, uncontrolled_D, frames, uncontrolled_frames, frame_every, throttle=None,
-                fps=30, out_dir=str(STARTS_DIR / "run"), name_keys=None, verbose=True, uncontrolled_q=None):
+                fps=30, out_dir=str(STARTS_DIR / "run"), name_keys=None, verbose=True, uncontrolled_q=None, flat=None):
     """One lane as a film: ω controlled beside ω uncontrolled, over the run's measure and the actions.
 
     The measure is D unless the run's task is about another, when `throttle`
-    and `uncontrolled_q` carry its series as plot_run_summary takes them.
+    and `uncontrolled_q` carry its series as plot_run_summary takes them, as
+    `flat` does the flat baseline's.
 
     `frames` and `uncontrolled_frames` are ω in physical space (the dye, of
     a mixing run) every `frame_every` steps from the start, (F, n, n) each. Written as an mp4 where
@@ -282,6 +292,8 @@ def animate_run(flow, lane, values, uncontrolled_D, frames, uncontrolled_frames,
     ax_d.plot(t, Uq, color=UNCONTROLLED_COLOR, lw=1, label="no control")
     if throttle is not None:
         ax_d.plot(t, Tq, color=THROTTLE_COLOR, lw=1, label=f"constant a₁ = {throttle[1]:+.3f}")
+    if flat is not None:
+        ax_d.plot(t, flat[2], color=FLAT_COLOR, lw=1, label=f"flat ā, ‖ā‖ = {np.linalg.norm(flat[1]):.3f}")
     ax_d.plot(t, q, color=SUCCEEDED_COLOR, lw=1.4, label="controlled")
     _mark_task(ax_d, values, t, event)
     ax_d.set_ylabel(measure_label(values))
@@ -382,6 +394,8 @@ def plot_success_by_start(path, save=False, threshold=None):
         s = np.array([float(r["success"]) for r in group])
         base = np.array([float(r["uncontrolled_success"]) for r in group])
         thr = np.array([float(r["throttle_success"]) if r.get("throttle_success") else np.nan for r in group])
+        fl = np.array([float(r["flat_success"]) if r.get("flat_success") else np.nan for r in group])
+        fe = np.array([float(r["flat_eq_success"]) if r.get("flat_eq_success") else np.nan for r in group])
         better = s > base
         n = len(group)
         fig, ax = plt.subplots(figsize=(max(8, 0.45 * n + 2), 5.5))
@@ -392,8 +406,14 @@ def plot_success_by_start(path, save=False, threshold=None):
         if np.isfinite(thr).any():
             ax.scatter(pos, thr * 100, marker="x", s=30, color=THROTTLE_COLOR, zorder=4,
                        label="constant a₁ throttle at equal ‖a‖²")
+        if np.isfinite(fl).any():
+            ax.scatter(pos - 0.18, fl * 100, marker="o", s=14, color=FLAT_COLOR, zorder=4,
+                       label="flat ā (the run's mean action held)")
+            ax.scatter(pos + 0.18, fe * 100, marker="D", s=14, facecolors="none", edgecolors=FLAT_COLOR, zorder=4,
+                       label="flat ā at equal ‖a‖²")
         ax.set_xticks(pos, [f"seed {r['seed']}" for r in group], rotation=90, fontsize=8)
-        ax.set_ylim(min(80, float(np.floor(np.nanmin([s.min(), base.min(), np.nanmin(thr) if np.isfinite(thr).any() else 1]) * 10) * 10)), 104)
+        others = [np.nanmin(x) for x in (thr, fl, fe) if np.isfinite(x).any()]
+        ax.set_ylim(min(80, float(np.floor(np.nanmin([s.min(), base.min(), *others]) * 10) * 10)), 104)
         ax.set_ylabel(f"success (% of time {success_label(_task_of(group[0]))})")
         ax.yaxis.grid(True, alpha=0.3)
         ax.set_axisbelow(True)
@@ -401,6 +421,9 @@ def plot_success_by_start(path, save=False, threshold=None):
         title = f"Success by start: {better.sum()}/{n} beat no control, mean {s.mean():.4f} vs {base.mean():.4f}"
         if np.isfinite(thr).any():
             title += f"; {(s > thr).sum()}/{n} beat the throttle ({np.nanmean(thr):.4f})"
+        if np.isfinite(fl).any():
+            title += (f"\n{(s > fl).sum()}/{n} beat flat ā ({np.nanmean(fl):.4f}), "
+                      f"{(s > fe).sum()}/{n} beat it at equal ‖a‖² ({np.nanmean(fe):.4f})")
         if values:
             title += "\n" + _setting_label(values)
         ax.set_title(title)
@@ -498,6 +521,14 @@ def plot_sweep_metric(path, save=False):
                         continue
                     y = [mean(by_lam[k], "throttle_" + col) for k in lams]
                     ax.plot(x, y, marker="x", ls=":", color=color, label=f"{label}: constant a₁ at equal ‖a‖²")
+            if group[0].get("flat_success"):
+                for ax, col in zip(axes, cols):
+                    if col == "mean_abs_a":
+                        continue
+                    for prefix, mark, what in (("flat_", "s", "flat ā"), ("flat_eq_", "D", "flat ā at equal ‖a‖²")):
+                        y = [mean(by_lam[k], prefix + col) for k in lams]
+                        ax.plot(x, y, marker=mark, ls="-." if prefix == "flat_" else (0, (1, 3)), color=color,
+                                mfc="none", label=f"{label}: {what}")
         for ax, col in zip(axes, cols):
             if col != "mean_abs_a":
                 ax.axhline(mean(page_rows, "uncontrolled_" + col), color=UNCONTROLLED_COLOR, ls="--", label="no control")

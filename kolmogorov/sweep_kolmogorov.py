@@ -31,7 +31,10 @@ The task is run_kolmogorov.py's: -q is the measure it is about (D, peak,
 point, mix) and -obj what is wanted of it (below, above, max, min, hold,
 event), and success, the burst rate and the mean_q / max_q / final_q / reach /
 q_event columns are all of that measure against q* (-dth), for the run, for no
-control and for the throttle, which pushes the way the objective does. `reach`
+control, for the throttle, which pushes the way the objective does, and for the
+flat baseline: the lane's own mean action ā held from its start on every mode it
+actuates, as it is (flat_*) and scaled to the lane's mean ‖a‖² (flat_eq_*). A
+baseline that went non-finite says so in its *_dead column. `reach`
 is the Lyapunov times until the measure was first where the objective wants
 it, nan if it never was. Left out, -dth and -soft follow each grid point's
 measure. An event time (-te) must fall inside every duration it is swept with.
@@ -41,9 +44,10 @@ log₁₀ of how far the dye is from mixed (0 at the start, −1 at a tenth); it
 films show the dye in place of the vorticity.
 
 Each trained lane also gets its own summary in lane_runs/, as run_kolmogorov.py
--s writes one: a figure of D(t) beside no control and the equal-effort throttle,
-the actions and the window loss; a json of its parameters and metrics; and an
-npz of D, a, the uncontrolled and throttle D, the laws and the training history.
+-s writes one: a figure of D(t) beside no control, the equal-effort throttle and
+the flat baseline, the actions and the window loss; a json of its parameters and
+metrics; and an npz of D, a, the uncontrolled, throttle and flat D, the flat
+action ā, the laws and the training history.
 They are the sweep's own runs, not reruns, at each lane's longest duration (a
 shorter one is the start of it), and without vorticity snapshots, which the
 batch does not keep. -nl skips them.
@@ -62,12 +66,27 @@ at the default frame every 10 steps.
 
 The csv is rewritten after every batch, so a long sweep that dies keeps what it
 finished.
+
+Lanes are reused between sweeps. A lane is the same lane when every run
+parameter but the duration is the same, and the float precision, the chunking
+and the training code (kolmogorov.py and kolmogorov_training.py, byte for byte)
+are too. Every earlier sweep's lane_runs/ is looked through when a sweep starts.
+A lane that some sweep already trained at least as far is read from its files,
+not trained. One trained less far, to a whole number of strides, carries on
+from where that run ended: its flow, its law and Adam's state, and its series
+so far, saved for that in its npz (about 12 KB). A reused lane is the earlier
+batch's run of it, which agrees with this batch's own to roundoff grown by the
+chaos. Filmed lanes are always trained afresh, since a film needs every
+window's state. --no-cache trains everything; -nl saves no lane files, so
+lanes trained without them can't be reused later.
 """
 
 import argparse
 import concurrent.futures
 import contextlib
 import csv
+import glob
+import hashlib
 import io
 import itertools
 import math
@@ -93,11 +112,14 @@ from kolmogorov_training import (
     KSHAPING,
     OBJECTIVES,
     Controller,
+    KolmogorovRun,
     _parse_modes,
+    constant_action,
     constant_throttle,
     controlled_frames,
     duration_steps,
     event_step,
+    flat_actions,
     init_params,
     kcsv_value,
     kdefaults,
@@ -106,6 +128,7 @@ from kolmogorov_training import (
     lane_metrics,
     measure_defaults,
     measure_label,
+    resume_point,
     series_metrics,
     success_label,
     throttle_amplitude,
@@ -115,6 +138,84 @@ from kolmogorov_training import (
 )
 from params import parse_range
 from sweep import claim_sweep_dir, git_sha
+
+
+# -- reusing lanes between sweeps ------------------------------------------------
+
+
+def code_fingerprint():
+    """Of the code a lane's numbers come from: the adapter and the trainer, byte for byte."""
+    h = hashlib.sha256()
+    for name in ("kolmogorov.py", "kolmogorov_training.py"):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), "rb") as f:
+            h.update(f.read())
+    return h.hexdigest()[:16]
+
+
+def lane_key(point, fp64, chunk, fingerprint):
+    """What makes two lanes the same lane: every parameter but the duration, the precision, the chunks, the code."""
+    values = {p.name: (list(point[p.name]) if isinstance(point[p.name], tuple) else point[p.name])
+              for p in KPARAMS if p.name != "duration"}
+    text = json.dumps({"values": values, "fp64": bool(fp64), "chunk": int(chunk), "code": fingerprint},
+                      sort_keys=True)
+    return hashlib.sha256(text.encode()).hexdigest()[:24]
+
+
+class LaneCache:
+    """The lanes earlier sweeps saved, by lane_key: each one's length, files and whether it can be carried on."""
+
+    def __init__(self, root):
+        self.entries = {}
+        for path in glob.glob(os.path.join(root, "plots", "sweep_*", "lane_runs", "*.json")):
+            try:
+                with open(path) as f:
+                    cache = json.load(f).get("cache")
+            except (OSError, ValueError):
+                continue
+            npz = path[:-5] + ".npz"
+            if cache and os.path.exists(npz):
+                self.entries.setdefault(cache["key"], []).append({**cache, "npz": npz})
+
+    def __len__(self):
+        return sum(len(v) for v in self.entries.values())
+
+    def lookup(self, key, steps, stride):
+        """("hit", entry) for a saved lane at least `steps` long, ("resume", entry) for the longest shorter one
+        that can be carried on, else (None, None)."""
+        found = self.entries.get(key, [])
+        whole = [e for e in found if e["steps"] >= steps]
+        if whole:
+            return "hit", min(whole, key=lambda e: e["steps"])
+        go_on = [e for e in found if e["resumable"] and e["steps"] < steps and e["steps"] % stride == 0]
+        if go_on:
+            return "resume", max(go_on, key=lambda e: e["steps"])
+        return None, None
+
+
+def _load_lane(entry, ctrl, flow):
+    """A saved lane as a single-lane KolmogorovRun, its end state and Adam's state too when it has them."""
+    z = np.load(entry["npz"])
+    steps, k = int(entry["steps"]), int(entry["windows"])
+    adam = None
+    if "adam_count" in z.files:
+        adam = {"m": {"W": z["adam_mW"][None], "b": z["adam_mb"][None]},
+                "v": {"W": z["adam_vW"][None], "b": z["adam_vb"][None]}, "count": z["adam_count"].reshape(1)}
+    return KolmogorovRun(
+        W=z["W"][:k, None], b=z["b"][:k, None], D=z["D"][: steps + 1, None], a=z["a"][: steps + 1, None],
+        history=z["history"][: k * ctrl.iters, None], windows=np.array([k]), steps=np.array([steps]),
+        seg=ctrl.seg, stride=ctrl.stride, iters=ctrl.iters, dt=flow.dt, dead=np.array([int(entry["dead"])]),
+        q=z["q"][: steps + 1, None], end=z["end"][None] if "end" in z.files else None, adam=adam,
+    )
+
+
+def lane_state_arrays(lane):
+    """What a saved lane needs beyond its series to be carried on later: its end and Adam's state then."""
+    if lane.end is None or lane.adam is None:
+        return {}
+    return {"end": np.asarray(lane.end[0]),
+            "adam_mW": np.asarray(lane.adam["m"]["W"][0]), "adam_mb": np.asarray(lane.adam["m"]["b"][0]),
+            "adam_vW": np.asarray(lane.adam["v"]["W"][0]), "adam_vb": np.asarray(lane.adam["v"]["b"][0]),
+            "adam_count": np.asarray(lane.adam["count"][0])}
 
 
 def parse_axis(spec):
@@ -152,12 +253,14 @@ def group_grid(grid):
 
 
 def save_lane_run(directory, name_keys, flow, cut, point, metrics, uncontrolled_D, throttle_D, amplitude,
-                  uncontrolled_q, throttle_q):
+                  uncontrolled_q, throttle_q, flat=None, cache=None, state=None):
     """One lane's summary figure, metrics and trajectories, as run_kolmogorov.py -s writes them.
 
     Drawn from the sweep's own run rather than a rerun of it, so the figure is
     the run its csv row scores. No vorticity snapshots: the batch does not keep
-    the states.
+    the states. `flat` is (D, ā, q) of the run's own mean action held.
+    `cache` is the lane's entry for later sweeps (LaneCache), and `state` the
+    arrays that let them carry it on (lane_state_arrays).
     """
     from kolmogorov_figures import plot_run_summary
 
@@ -165,13 +268,17 @@ def save_lane_run(directory, name_keys, flow, cut, point, metrics, uncontrolled_
     # the plotter narrates each file, which from hundreds of lanes buries the log
     with contextlib.redirect_stdout(io.StringIO()):
         plot_run_summary(flow, cut, point, uncontrolled_D, throttle=(throttle_D, amplitude, throttle_q), save=True,
-                         out_dir=directory, name_keys=name_keys, uncontrolled_q=uncontrolled_q)
-    with open(os.path.join(directory, stem + ".json"), "w") as f:
-        json.dump({"values": {k: list(v) if isinstance(v, tuple) else v for k, v in point.items()},
-                   "metrics": metrics, "flow": flow.describe()}, f, indent=2)
+                         out_dir=directory, name_keys=name_keys, uncontrolled_q=uncontrolled_q, flat=flat)
+    # the npz before the json: a json is what makes a lane findable, and it must find its npz whole
     np.savez_compressed(os.path.join(directory, stem + ".npz"), D=cut.D[:, 0], a=cut.a[:, 0], U=uncontrolled_D,
                         throttle=throttle_D, W=cut.W[:, 0], b=cut.b[:, 0], history=cut.history[:, 0],
-                        q=cut.q[:, 0], Uq=uncontrolled_q, throttle_q=throttle_q)
+                        q=cut.q[:, 0], Uq=uncontrolled_q, throttle_q=throttle_q,
+                        **({} if flat is None else {"flat": flat[0], "flat_action": flat[1], "flat_q": flat[2]}),
+                        **(state or {}))
+    with open(os.path.join(directory, stem + ".json"), "w") as f:
+        json.dump({"values": {k: list(v) if isinstance(v, tuple) else v for k, v in point.items()},
+                   "metrics": metrics, "flow": flow.describe(),
+                   **({} if cache is None else {"cache": {**cache, "resumable": bool(state)}})}, f, indent=2)
 
 
 def longest(points):
@@ -288,17 +395,19 @@ class Films:
             print(f"{len(self.failed)} film(s) FAILED to draw; the first: {self.failed[0]}", flush=True)
 
 
-def train_group(shape, lanes, args, lane_dir=None, name_keys=None, films=None):
+def train_group(shape, lanes, args, lane_dir=None, name_keys=None, films=None, cache=None, stats=None):
     """Train one group, a batch of lanes at a time: yields each batch's csv rows as it finishes.
 
     With `lane_dir`, every lane's summary is saved there too (save_lane_run);
-    with `films`, the lanes it wants are queued to be drawn.
+    with `films`, the lanes it wants are queued to be drawn. With `cache` (a
+    LaneCache), lanes an earlier sweep trained are read or carried on rather
+    than trained afresh; `stats` counts which.
     """
     values = dict(zip(KSHAPING, shape))
     dtype = jnp.float64 if args.fp64 else jnp.float32
-    flow = make_flow(values["measure"], re=values["re"], modes=values["modes"], dtype=dtype)
+    flow = make_flow(values["measure"], re=values["re"], dt=values["dt"], modes=values["modes"], dtype=dtype)
     # the throttle baseline: mode 4 alone, whatever the run actuates
-    flow4 = make_flow(values["measure"], re=values["re"], modes=(4,), dtype=dtype)
+    flow4 = make_flow(values["measure"], re=values["re"], dt=values["dt"], modes=(4,), dtype=dtype)
     starts = load_starts(values["re"], start_set=values["start_set"])
     ctrl = Controller(flow, window=values["lookahead"], stride=values["stride"], iters=values["iters"],
                       chunk=None if args.chunk == 0 else args.chunk, obs=values["obs"],
@@ -318,23 +427,50 @@ def train_group(shape, lanes, args, lane_dir=None, name_keys=None, films=None):
         init = {k: jnp.concatenate([i[k] for i in inits]) for k in ("W", "b")}
         # a film replays every window from the state it started in, so a batch with one keeps them all
         filmed = films is not None and any(films.wants(longest(lanes[k])) for k in keys[lo : lo + args.batch])
+        need = duration_steps(farthest, ctrl.window, ctrl.seg)
+        fingerprint = code_fingerprint()
+        lane_keys = [lane_key(longest(lanes[keys[lo + i]]), args.fp64, args.chunk, fingerprint) for i in range(len(chunk))]
+        from_cache, resumes = {}, [None] * len(chunk)
+        for i in range(len(chunk)):
+            if cache is None or (films is not None and films.wants(longest(lanes[keys[lo + i]]))):
+                continue
+            kind, entry = cache.lookup(lane_keys[i], need, ctrl.stride)
+            if kind == "hit":
+                saved_lane = _load_lane(entry, ctrl, flow)
+                # cut only when longer: one just as long keeps its end, so this sweep's copy can be carried on too
+                from_cache[i] = saved_lane if int(saved_lane.steps[0]) == need else saved_lane.cut(need)
+            elif kind == "resume" and not filmed:
+                # a batch with a film keeps every window's state, which a lane taken up part way has not got
+                resumes[i] = resume_point(_load_lane(entry, ctrl, flow))
+        train = [i for i in range(len(chunk)) if i not in from_cache]
         t0 = time.time()
-        run = train_receding_horizon(
-            ctrl, s0, duration=farthest,
-            learning_rate=[v["learning_rate"] for v in chunk],
-            effort_weight=[v["effort_weight"] for v in chunk],
-            threshold=[v["threshold"] for v in chunk],
-            softness=[v["softness"] for v in chunk],
-            init=init, snap_every=1 if filmed else None, verbose=args.verbose,
-            event=[v["event"] for v in chunk], grad_clip=[v["grad_clip"] for v in chunk],
-        )
-        print(f"  {len(chunk)} lane(s) to {farthest:g} T_L in {time.time() - t0:.0f}s", flush=True)
-        U, Uq = ctrl.free_series(s0, int(run.steps.max()))
+        got = {i: lane for i, lane in from_cache.items()}
+        if train:
+            pick = np.array(train)
+            run = train_receding_horizon(
+                ctrl, s0[pick], duration=farthest,
+                learning_rate=[chunk[i]["learning_rate"] for i in train],
+                effort_weight=[chunk[i]["effort_weight"] for i in train],
+                threshold=[chunk[i]["threshold"] for i in train],
+                softness=[chunk[i]["softness"] for i in train],
+                init={k: v[pick] for k, v in init.items()}, snap_every=1 if filmed else None, verbose=args.verbose,
+                event=[chunk[i]["event"] for i in train], grad_clip=[chunk[i]["grad_clip"] for i in train],
+                resume=[resumes[i] for i in train] if any(r is not None for r in resumes) else None,
+            )
+            got.update({i: run.lane(j) for j, i in enumerate(train)})
+        resumed = sum(r is not None for r in resumes)
+        if stats is not None:
+            stats["cached"] += len(from_cache)
+            stats["resumed"] += resumed
+            stats["fresh"] += len(train) - resumed
+        print(f"  {len(chunk)} lane(s) to {farthest:g} T_L in {time.time() - t0:.0f}s: {len(train) - resumed} trained, "
+              f"{resumed} carried on from an earlier sweep, {len(from_cache)} read from one", flush=True)
+        U, Uq = ctrl.free_series(s0, need)
 
         # every (lane, duration) cut, then one batched throttle run per duration
         cuts, saved = [], []
         for i, v in enumerate(chunk):
-            lane = run.lane(i)
+            lane = got[i]
             for point in lanes[keys[lo + i]]:
                 steps = duration_steps(point["duration"], ctrl.window, ctrl.seg)
                 cut = lane.cut(steps)
@@ -355,24 +491,40 @@ def train_group(shape, lanes, args, lane_dir=None, name_keys=None, films=None):
                     for c in group]
             T, Tq = constant_throttle(flow4, s0[np.array([c[0] for c in group])], amps, steps,
                                       values["measure"], values["point"])
+            # the flat baseline: each lane's own mean action held, as it is and at the lane's effort, on its modes
+            flats = [flat_actions(c[4].a[:-1, 0], c[3]["mean_a2"]) for c in group]
+            rows_of = np.array([c[0] for c in group])
+            F, Fq = constant_action(flow, s0[np.concatenate([rows_of, rows_of])],
+                                    np.stack([f[0] for f in flats] + [f[1] for f in flats]), steps,
+                                    values["measure"], values["point"])
             for j, (i, _, point, m, cut, how) in enumerate(group):
                 m["throttle_amplitude"] = amps[j]
                 m.update(series_metrics(T[:, j], point["threshold"], flow.dt, Tq[:, j], prefix="throttle_", **how))
+                m["flat_mean_a2"] = float(np.sum(flats[j][0] ** 2))
+                m.update(series_metrics(F[:, j], point["threshold"], flow.dt, Fq[:, j], prefix="flat_", **how))
+                k = j + len(group)
+                m.update(series_metrics(F[:, k], point["threshold"], flow.dt, Fq[:, k], prefix="flat_eq_", **how))
                 rows.append({**point, **m})
                 # one summary and one film a lane, at its longest duration: the others are its start
                 if (lane_dir or filmed) and point is longest(lanes[keys[lo + i]]):
-                    saved.append((i, cut, point, m, U[: steps + 1, i], T[:, j], amps[j], Uq[: steps + 1, i], Tq[:, j]))
+                    whole = got[i] if int(got[i].steps[0]) == steps else None
+                    saved.append((i, cut, point, m, U[: steps + 1, i], T[:, j], amps[j], Uq[: steps + 1, i], Tq[:, j],
+                                  (F[:, j], flats[j][0], Fq[:, j]),
+                                  {"key": lane_keys[i], "code": fingerprint, "steps": steps,
+                                   "windows": int(cut.windows[0]), "dead": int(cut.dead[0])},
+                                  lane_state_arrays(whole) if whole is not None else {}))
 
         if lane_dir and saved:
             t0 = time.time()
-            for _, cut, point, m, lane_U, lane_T, amp, lane_Uq, lane_Tq in saved:
-                save_lane_run(lane_dir, name_keys, flow, cut, point, m, lane_U, lane_T, amp, lane_Uq, lane_Tq)
+            for _, cut, point, m, lane_U, lane_T, amp, lane_Uq, lane_Tq, flat, entry, state in saved:
+                save_lane_run(lane_dir, name_keys, flow, cut, point, m, lane_U, lane_T, amp, lane_Uq, lane_Tq, flat,
+                              cache=entry, state=state)
             print(f"  {len(saved)} lane summaries in {lane_dir} in {time.time() - t0:.0f}s", flush=True)
         yield rows
         # once the rows are out and in the csv: queuing can wait on films still being drawn
         if filmed:
             films.draw(ctrl, s0, [(i, cut, point, lane_U, (lane_T, amp, lane_Tq), lane_Uq)
-                                  for i, cut, point, _, lane_U, lane_T, amp, lane_Uq, lane_Tq in saved])
+                                  for i, cut, point, _, lane_U, lane_T, amp, lane_Uq, lane_Tq, *_ in saved])
 
 
 def write_csv(path, rows):
@@ -446,6 +598,8 @@ def main(argv=None):
                         help="processes drawing films (default: %(default)s)")
     parser.add_argument("-sc", "--replot", metavar="CSV", help="replot a finished sweep's csv and exit")
     parser.add_argument("--fp64", action="store_true", help="train in float64 (default: float32)")
+    parser.add_argument("--no-cache", "--no_cache", dest="no_cache", action="store_true",
+                        help="train every lane afresh, reusing none an earlier sweep saved")
     parser.add_argument("--dry-run", "--dry_run", dest="dry_run", action="store_true",
                         help="print the grid and its groups, and exit")
     parser.add_argument("-v", "--verbose", action="store_true", help="print training progress")
@@ -513,8 +667,12 @@ def main(argv=None):
     films = None
     if selection is not None:
         films = Films(selection, args.frame_every, args.fps, max(1, args.jobs), os.path.join(out, "lane_runs"), name_keys)
+    cache = None if args.no_cache else LaneCache(ROOT)
+    if cache is not None:
+        print(f"{len(cache)} lane(s) saved by earlier sweeps to reuse from")
+    stats = {"fresh": 0, "resumed": 0, "cached": 0}
     for g, (shape, lanes) in enumerate(groups.items(), start=1):
-        for batch_rows in train_group(shape, lanes, args, lane_dir, name_keys, films):
+        for batch_rows in train_group(shape, lanes, args, lane_dir, name_keys, films, cache, stats):
             rows.extend(batch_rows)
             # after every batch, so a long sweep that dies keeps what it finished
             write_csv(path, rows)
@@ -537,6 +695,7 @@ def main(argv=None):
                 "selection": {k: [list(v) if isinstance(v, tuple) else v for v in vals] for k, vals in selection.items()},
                 "frame_every": args.frame_every, "fps": args.fps, "drawn": films.drawn, "failed": len(films.failed)},
             "runtime_s": runtime,
+            "lanes_reused": stats,
             "git_sha": git_sha(),
             "finished": datetime.now(timezone.utc).isoformat(),
         }, f, indent=2)
@@ -550,9 +709,15 @@ def main(argv=None):
             return np.array([r[name] for r in task_rows], float)
 
         s, u, th = col("success"), col("uncontrolled_success"), col("throttle_success")
+        fl, fe = col("flat_success"), col("flat_eq_success")
         print(f"{objective} of {measure}, success the time with {success_label(task_rows[0])}: "
               f"mean success {s.mean():.4f} vs uncontrolled {u.mean():.4f} vs throttle at equal ‖a‖² {th.mean():.4f}; "
               f"{(s > u).sum()}/{len(s)} rows beat no control, {(s > th).sum()} beat the throttle")
+        print(f"  flat baseline (the run's own mean action held): {fl.mean():.4f} as it is "
+              f"(‖ā‖² {np.nanmean(col('flat_mean_a2')):.4g} vs the run's {np.nanmean(col('mean_a2')):.4g}), "
+              f"{fe.mean():.4f} at equal ‖a‖²; {(s > fl).sum()}/{len(s)} rows beat it, {(s > fe).sum()} at equal ‖a‖²; "
+              f"non-finite baselines: throttle {int(col('throttle_dead').sum())}, flat {int(col('flat_dead').sum())}, "
+              f"flat at equal ‖a‖² {int(col('flat_eq_dead').sum())}")
         if (measure, objective) != ("D", "below"):
             dead = int((col("dead") >= 0).sum())
             print(f"  mean {measure_label(task_rows[0])} {np.nanmean(col('mean_q')):.4g} vs uncontrolled "

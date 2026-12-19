@@ -43,6 +43,121 @@ Phases 0–4 built and checked, the Phase 5 pilot run on both actuator sets, and
   - sweep_051 (`hold` of `peak` at 15, same starts): within ±1.61 of 15 for 0.879 of the time (0.78 to 0.95) against 0.307 for the throttle, better on 16 of 16; past the first 0.5 T_L, 0.958 of the time with an rms deviation of 0.70; ‖a‖ 0.72; no lane non-finite.
   - sweep_054 (`max` of `D` and of `peak`, 16 starts, λ = 0.1, 0.3, 1, 3, 10, 30, 100, 4 T_L). Mean D: 1.03 / 0.88 / 0.44 / 0.23 / 0.14 / 0.13 / 0.12 against 0.117 uncontrolled and 1.06 / 0.90 / 0.33 / 0.16 / 0.12 / 0.12 / 0.12 for the throttle; 5 and 4 of 16 lanes non-finite at λ = 0.1 and 0.3, none from 1; the law is above the throttle on 13–14 of 16 starts only for λ = 1 to 10. Mean peak |ω|: 28.3 / 26.3 / 19.7 / 13.1 / 9.9 / 8.9 / 8.3 against 8.16 uncontrolled and 24.2 / 17.6 / 12.8 / 10.2 / 8.7 / 8.3 / 8.2 for the throttle, above it on 14 or more of 16 starts up to λ = 30; 2 lanes non-finite at λ = 0.1 and none above.
   - sweep_055 (the same grid to 25 T_L, read at 4, 10 and 25; 72 min; its 4 T_L rows are sweep_054's exactly). Non-finite lanes keep accumulating: for `D`, 5 → 10 → 11 of 16 at λ = 0.1, 4 → 6 → 9 at 0.3 and 0 → 0 → 2 at 1; for `peak`, 2 → 2 → 4 at 0.1, 0 → 1 → 1 at 0.3 and none from 1. The middle penalties are still ramping at 4 T_L: mean D at λ = 3 goes 0.23 → 0.32 → 0.38 and at λ = 10, 0.14 → 0.23 → 0.29, above the throttle on 16 and 14 of 16 starts at 25 T_L. `peak` at λ = 1 holds 19.7 → 20.0 → 19.5 with no lane lost and is above the throttle (13.1) on 16 of 16 at every horizon; at λ = 0.1 it decays to 21.6 and the throttle (22.1) is ahead. One throttle lane itself went non-finite (`D`, λ = 0.1, start 9, a₁ = 6.95, at 9.3 T_L), which the baseline's columns do not flag: `throttle_mean_q` for that cell is meaningless.
+- **Flat baseline (2026-12-17, worktree `flat-baseline`):** does the law beat its own mean action held? The flat baseline is ā, the lane's mean action on every mode it actuates, signs kept, held from the same start. It is scored as it is (`flat_*` columns) and scaled to the lane's mean ‖a‖² (`flat_eq_*`), beside the throttle, in every run and sweep. Baselines also get a `*_dead` column, which fixes the sweep_055 gap. Two sweeps, both 16 starts, 4 T_L, λ 0.01 / 0.1 / 1, modes 4567 and 567:
+  - sweep_060: `below`, pre-burst starts, D* 0.2 and 0.107.
+  - sweep_061: `above`, attractor starts. Its 4567 rows are sweep_046's exactly.
+  - Results, success for law vs flat ā at equal ‖a‖², with paired Wilcoxon over 16 starts:
+    - `below`, D* 0.2, 4567: 1.000 vs 0.955 at λ 0.1 (p 0.016) and 1.000 vs 0.834 at λ 1 (p 0.002).
+    - Same with 567: 1.000 vs 0.848–0.878 at λ 0.01–0.1, and 0.937 vs 0.838 at λ 1.
+    - `below`, D* 0.107, 4567, λ 1: 0.805 vs 0.601, better on 16 of 16.
+    - `above`, 4567, λ 0.1: 0.925 vs 0.495, better on 16 of 16.
+    - Where the effort is large, the law is mostly its mean and the flat baseline ties or wins. At λ 0.01, ‖ā‖² is 84–96% of ‖a‖² for `below` 4567. At D* 0.107 it is 0.990 vs 0.997, with flat better on 6 starts (p 0.03). `above` 4567 at λ 0.01 is 0.948 vs 0.902, 8 up and 8 down.
+    - At λ 1 the DC share falls to 13–23%, which is where feedback pays.
+    - On 567, ā can be worse than no control. A constant on modes 5–7 raises D (the Phase 1 table): `below` 567, D* 0.2, λ 0.1 seed 3 scores 0.55 flat against 0.94 with no control.
+  - Constant-effort frontier: constants along ā and along the throttle's e₄, at 0.1–10× the law's ‖a‖². To match the law's success, a constant needs a median 3× the effort for `above` 4567 λ 0.1, 4–5× for `below` 4567 D* 0.2 λ 1 (19% never within 10×), and 3× for D* 0.107 λ 1.
+    - A constant along ā never matches `below` 567 D* 0.107 at λ 0.01 (16 of 16) or λ 0.1 (11 of 16).
+    - The mode-4 throttle beats the 567 law there, at a third of its effort. It uses a mode the law is not given.
+  - Verdict: the feedback beats holding its own mean, at equal effort, wherever λ makes effort costly. At small λ the law has learned little more than a constant push.
+  - The analysis script was a one-off, not kept in the repo. Films of 4 lanes were made with `run_kolmogorov.py -like … -anim`, which now draws the flat line.
+  - **Best constant (same day):** for each setting, the best single constant for all 16 starts on the law's own modes, with ‖c‖² capped at the law's mean ‖a‖² averaged over the starts. It is scored leave-one-out: chosen on 15 starts, scored on the 16th.
+    - Search: directions on the {−1, 0, 1}^m grid × 11–14 efforts, then 40 refinements at the cap. Each (start, constant) run is scored against every D*: 62k constant runs in 15 min.
+    - The law beats it in 10 of 18 settings and loses 2, both at λ 0.01: `below` D* 0.107 4567 (0.990 vs 0.997, 6 starts worse) and `above` 4567 (0.948 vs 0.977, 14 starts worse). The other 6 tie.
+    - Law vs best constant: `below` D* 0.2 4567 λ 1, 1.000 vs 0.743 (13 better, 0 worse); D* 0.107 λ 1, 0.805 vs 0.667 (15 / 1); `above` 4567 λ 0.1, 0.925 vs 0.475 (16 / 0); `below` 567 D* 0.2 λ 0.1, 1.000 vs 0.736 (14 / 0); 567 D* 0.107 λ 0.1, 0.537 vs 0.228.
+    - The best constants on 4567 are the throttle's direction: −a₁ for `below`, +a₁ for `above`, at the full cap. On 567 for `below`, it is a push of +a on k = 6.
+    - Same verdict as the flat ā baseline. The constant chosen out of sample is usually weaker than ā held per start, which has each start's hindsight; it is stronger in the two `above` settings at λ 0.01 (4567: 0.977 vs 0.902; 567: 0.842 vs 0.794).
+    - The best constant per start, at the lane's own effort, is below the law except for `below` 567 D* 0.107 λ 1 (0.442 vs 0.240).
+    - Script and results: `plots/kolmogorov/flat_baseline_films/best_constant.{py,json}`.
+- **Replay test (2026-12-17, worktree `flat-baseline`):** does a lane's action history work from another start?
+  - `kolmogorov/replay_kolmogorov.py` plays every lane's saved a(t), open loop, from every start of its setting: 16 × 16 runs per setting, 4608 for sweep_060 + 061 in 65 s. Output in `plots/replay_060_061/`.
+  - A lane's own history from its own start reproduces the controlled run exactly (|Δq| = 0 in float32), so the replay is faithful.
+  - The law beats the mean of the other 15 histories in 12 of 18 settings (p < 0.05, paired over recipients), and never loses.
+  - Clearest: `above` 4567 λ 0.1, 0.925 vs 0.406 (16 / 0), and even the best of the 15 with hindsight only reaches 0.798; `below` 567 D* 0.107 λ 0.1, 0.537 vs 0.214.
+  - With modes 567 a borrowed history is no better than no control in every `below` setting (e.g. 0.214 vs 0.217). The law's push there is specific to its own start.
+  - Ties: `below` 4567 at λ 0.01 and 0.1 (borrowed 0.990 and 0.967), where the law is mostly the constant mode-4 throttle and any start's history carries it; and settings at λ 1, where the law barely acts.
+  - `above` 4567 λ 0.01 is the exception to "constant-like transfers": borrowed 0.640 vs the law's 0.948, with no control at 0.063.
+  - Verdict: the controller learns start-specific strategies; its histories transfer only where it is close to a constant push.
+- **Lookahead sweep (2026-12-17, `plots/sweep_067`):** lookahead 0.5, 1, 1.5 and 2 T_L at λ 1, D* 0.2 `below`, attractor starts, modes 4567 and 567, 16 starts, 25 T_L (read at 4 and 10). 128 lanes in 1 h 57 min: group time is proportional to the window, 345 s at 0.5 T_L to 1358 s at 2.
+  - The ceiling caveat holds: no control scores 0.953 at 25 T_L (burst rate 0.0625 per T_L), so success compares lookaheads only at the top end. Burst rate and effort separate them better.
+  - Modes 4567: success 0.999–1.000 at every window, but the effort falls as the window grows: mean ‖a‖² 0.0045, 0.0014, 0.0007, 0.0005 for lookahead 0.5, 1, 1.5, 2 (9× less at 2 than at 0.5). Start 10: 0.0170 → 0.0004.
+  - Modes 567: lookahead 0.5 fails: 0.930, below no control (0.953), with a burst rate of 0.0875 against 0.0625; it loses to no control on 10 of 16 starts. Lookahead 1 gives 0.991 (0.0225 bursts per T_L), and 1.5 and 2 give 0.999 with almost no bursts, at less effort than 1 (0.0009 and 0.0007 vs 0.0016).
+  - Replay test (`plots/replay_sweep_067`): the law beats other starts' histories 16/0 in 7 of 8 settings (p 3e-5). The exception is 567 at lookahead 0.5, where the law itself does no better than the borrowed histories (0.930 vs 0.939). Borrowed histories score 0.94–0.95, the same as no control.
+  - Verdict: a longer window lets the law act earlier and more gently. A half-T_L window is too short to see a burst coming without mode 4; from 1.5 T_L on, the controller suppresses all but a few bursts at least effort.
+  - Films of start 10 at each window and mode set: `plots/sweep_067/films`.
+- **A larger time step (2026-12-17, `plots/kolmogorov/dt_check.{py,json}`):** dt 0.02 (400 steps per T_L) against 0.01. No training needed.
+  - Attractor statistics, float32, 128 starts × 1000 tu, 0.01 / 0.02 / 0.04:
+    - mean D 0.1174 / 0.1171 / 0.1172 (±0.0005);
+    - 95th percentile 0.208 / 0.206 / 0.205;
+    - time below 0.15 0.899 / 0.902 / 0.901;
+    - burst onsets above 0.2 per T_L 0.068 / 0.065 / 0.066 (±0.003).
+    All finite.
+  - Lyapunov exponent (float64 Benettin, 32 × 300 tu): 0.1305 ± 0.0045 at 0.01, 0.1299 ± 0.0031 at 0.02.
+  - Window gradients against a dt 0.005 reference, with the same law (random, scale 0.1), the same 16 starts, λ 1 and D* 0.15:
+    - cosine 0.99999993 / 0.9999994 / 0.999997 for dt 0.01 / 0.02 / 0.04 (1.5 T_L window, worst start 0.99986 at 0.02);
+    - relative error 0.04% / 0.12% / 0.28%;
+    - float32 matches float64 at each dt.
+  - Verdict: dt 0.02 is as good as 0.01 for this controller, at half the steps. dt 0.04 also passed these checks, but it is 1.5× from the stability limit (0.0625), and control that raises vorticity speeds the flow up.
+  - `-dt` is now a run and sweep parameter (default 0.01). Halve `-st` with a doubled `-dt` to re-plan as often.
+  - Confirmed with training (`plots/sweep_070`, analysis in `plots/sweep_070/analysis/`): dt 0.02 and 0.04 against sweep_068 (dt 0.01), at the same re-planning interval in time units (stride × dt = 0.5, 1 or 2 tu). Otherwise the same setup: lookahead 1.5, D* 0.15, λ 1, 25 T_L, 16 starts.
+    - Every pairing ties: success, mean D, effort and bursts above 0.2 (p ≥ 0.09).
+    - Re-planning every 1 tu, 567: 0.9929 (dt 0.01), 0.9937 (0.02), 0.9936 (0.04). 4567: 0.9987, 0.9987, 0.9988.
+    - Wall time per 16 lanes: 2× faster at dt 0.02, 4× at 0.04. Re-planning every 1 tu: 515 s, 258 s, 130 s.
+    - No control varies between the dt runs (0.909, 0.934, 0.916) because 16 uncontrolled 25 T_L trajectories diverge with any change to the arithmetic. The long-run statistics are the same (above).
+  - Recommended setup: lookahead 1.5, dt 0.04, stride 25 (re-plan every 1 tu), about 130 s per 16 lanes at 25 T_L, against 683 s for the old default (lookahead 1, stride 50, dt 0.01). Check dt 0.04 under the vorticity-raising objectives (`above`, `max`), which speed the flow toward the stability limit (0.0625), before using it there.
+  - Raising vorticity at larger dt (sweeps 071–076; analysis in `plots/sweep_070/analysis/raise_*`). Each sweep re-plans every 1 tu: dt 0.01/0.02/0.04 at stride 100/50/25. Lookahead 1.5, 16 attractor starts, read at 4 and 10 T_L. sweeps 071–073 are `above` (D* 0.2, λ 0.01 and 0.1); sweeps 074–076 are `max` of D (λ 1). Modes 4567 and 567 throughout.
+    - dt 0.04 is not safe when D is pushed far up. Non-finite lanes out of 16, at 10 T_L:
+      - `above` 4567 at λ 0.01: 13, with the throttle 12 (dt 0.01: 1; dt 0.02: 0);
+      - `max` 4567: 16 (dt 0.01: 0; dt 0.02: 2).
+      The throttle also blows up at dt 0.04, so it is the integrator, not the law. The step limit tightens as the flow speeds up, roughly once D exceeds ~1.
+    - dt 0.02 matches dt 0.01 except at the hardest push: `max` 4567 at λ 1 had 2 of 16 lanes non-finite (windows 24 and 31; peak D ≈ 1.4), against none at dt 0.01 (peak D 1.7). In every other setting it ties dt 0.01 on success, mean D and effort.
+    - The 567 settings, which raise D less, survive dt 0.04, apart from 2 lanes of `above` at λ 0.01.
+    - The result itself, at dt 0.01 / 0.02 over 10 T_L:
+      - `above` at λ 0.1 with 4567: success 0.946 / 0.946, against 0.06 with no control, 0.38 / 0.36 for the throttle and 0.20 / 0.16 for flat ā; the law beats both on 16 of 16 starts.
+      - With 567: 0.59 / 0.60, beating the throttle on 13–14 of 16.
+      - At λ 0.01 the throttle catches up, as in sweep_046.
+      - `max` at λ 1, 4567: mean D 0.35 / 0.33 against 0.12 with no control, beating flat ā on 15–16 of 16.
+    - Rule: dt 0.04 for suppression (`below`); dt 0.02 for raising objectives up to D ≈ 1; dt 0.01 for pushing D past ~1.5 (`max` at λ ≤ 1, `above` at λ 0.01 with mode 4).
+- **Effort frontier against lookahead (2026-12-17, sweep_077; analysis and `frontier.png` in `plots/sweep_077/analysis/`):** the sweep_042 question re-asked with the faster setup.
+  - Setup: `below` D* 0.15, λ 1/3/10/30/100 × lookahead 1/1.5/2 × modes 4567/567, 16 attractor starts, 25 T_L, dt 0.04, stride 25 (re-plan every 1 tu). 29 min for 480 lanes. No lane non-finite.
+  - A longer lookahead moves the failure point by about 10× in λ. Success at 25 T_L for lookahead 1 / 1.5 / 2 (no control 0.916):
+    - 4567: λ 1 0.969 / 0.999 / 0.999; λ 10 0.944 / 0.973 / 0.983; λ 30 0.901 / 0.945 / 0.972; λ 100 0.908 / 0.937 / 0.961.
+    - 567: λ 1 0.948 / 0.994 / 0.996; λ 10 0.897 / 0.957 / 0.976; λ 30 0.904 / 0.923 / 0.969; λ 100 0.859 / 0.915 / 0.932.
+  - Beating no control on paired starts:
+    - lookahead 1 stops at λ 3 (4567; 567 never significant);
+    - lookahead 1.5 to λ 10;
+    - lookahead 2 to λ 100 (4567) and λ 30 (567).
+  - At equal effort the longer lookahead wins: lookahead 2 at λ 30 (‖a‖² ≈ 1e-4) beats lookahead 1 at λ 1 (‖a‖² ≈ 8e-3), with 70× less effort.
+  - At lookahead 2 the law beats the equal-effort throttle at every λ (11–14 of 16 starts, p ≤ 0.05).
+  - Lookahead 1 at λ 1 only ties the throttle. The short window, not the effort penalty, limited sweep_042's lookahead-1 controller.
+  - Caveat: success differences under ~0.03 are within noise. The throttle at near-zero effort ranges 0.84–0.93 around no control's 0.916, because chaotic runs diverge.
+- **Stride sweep (2026-12-17, `plots/sweep_068` + `sweep_069`, analysis in `plots/sweep_068/analysis/`):** lookahead 1.5, D* 0.15, λ 1, attractor starts, 25 T_L, 16 starts, modes 4567 and 567, strides 50/100/200/400 at 3 iterations, plus stride 200 at 12 iterations on 567.
+  - Training time ∝ 1/stride: 1024, 515, 260 and 133 s per 16 lanes (567).
+  - Success at D* 0.15 hardly moves up to stride 200; stride 400 starts to lose.
+    - 4567: 0.9988, 0.9987, 0.9987, 0.9918.
+    - 567: 0.9943, 0.9929, 0.9901, 0.9863 (no control 0.909). No paired difference from stride 50 is significant (p ≥ 0.13).
+  - What larger strides cost is effort and a slightly higher D.
+    - 567 effort: 0.0022, 0.0031, 0.0031, 0.0037; stride 400 uses more on all 16 starts.
+    - 567 mean D: higher than stride 50 on 15/16 starts at strides 200 and 400.
+    - Stride 400 lets a few bursts above 0.2 through: 3 on 4567, 4 on 567, against none or 1 at stride 50.
+  - Every stride still beats no control (15/0, or 14/2 for 567 at 400) and the flat ā baseline (≥ 10/1).
+  - 12 iterations at stride 200 (the same compute as stride 50 at 3) score 0.9966 on 567, with no bursts above 0.2. That is between stride 200 at 3 iterations and better than stride 50 in the means, but not significantly (3↑ 3↓ against both). So the small loss at stride 200 looks like fewer Adam steps rather than re-planning less often.
+  - Trained for D* 0.15 rather than 0.2 (stride 50, lookahead 1.5): the same success at 0.15 (p ≥ 0.44) for 2.4× (567) to 6.5× (4567) the effort, and a lower mean D on all 16 starts. With softness 0.04 the soft step still charges for D a little below D*, so a lower D* buys a calmer flow, not more time under the threshold.
+  - Verdict: stride 100 is free (half the compute, no measurable loss), and stride 200 costs a little effort for a quarter of the compute. Spending the saving on more iterations per window looks better than re-planning more often.
+- **Is it the start or the controller? (2026-12-17, `kolmogorov/transfer_kolmogorov.py`, `plots/transfer_067`, `plots/transfer_060_061`)**
+  - Perturbed replay, the chaos control: each lane's own actions, open loop, from its own start nudged by 1e-6 of rms vorticity.
+    - At 4 T_L the nudge changes nothing: open loop from the nudged start scores exactly what the law did in all 18 settings of sweep_060/061. So the replay test's cross-start failures there are not sensitivity to the start: the histories really are specific to their start.
+    - At 25 T_L (sweep_067) the nudged trajectory decorrelates: own actions score 0.974–0.990 against the law's 0.999–1.000, still above another start's actions (about 0.94) and no control (0.953).
+  - Frozen-law transfer: each lane's sequence of laws, with feedback but never retrained, from the other 15 starts.
+    - A lane's own laws from its own start retrace the run (1e-9 in float64; |Δq| ≤ 4e-7 in float32).
+    - Other starts' laws never come near the controller (16/0 in 22 of 26 settings) and are no better than no control. The exceptions are mostly-constant-push settings, where they beat it: `below` 4567 D* 0.107 λ 0.01 (0.334 vs 0.217) and `above` 4567 λ 0.01 (0.173 vs 0.063).
+    - They are often worse than the open-loop histories: `above` 4567 λ 0.1 0.100 vs 0.406; `below` 567 D* 0.107 λ 0.1 0.168 vs 0.214. A law applied to a state it was not fitted to sets the wrong action.
+    - At 25 T_L even a lane's own laws from the nudged start fall to 0.968–0.987, once the trajectory has left the one they were fitted along.
+  - Verdict: no single law is a general controller. Each window's law is a local fit to the state the flow was in, good for about a stride. What generalises is the procedure, re-fitting online, not any law it produces.
+  - The laws were matched by time, not by state. A law chosen by nearest state, or one law trained over many starts, would test a general policy directly.
+- **Lane reuse in sweeps (2026-12-17, worktree `flat-baseline`):**
+  - A lane is the same lane when its parameters (all but duration), precision, chunking and the code of `kolmogorov.py` + `kolmogorov_training.py` (byte for byte) match. A sweep then reads it from an earlier sweep's `lane_runs/` instead of training it.
+  - A shorter saved lane is carried on from its end: its flow, law, Adam state and series, about 12 KB more per lane npz. The trainer takes per-lane `resume` points.
+  - Checked: a 0.5 → 1 T_L carried-on sweep and a cache-read sweep were bit-identical to fresh runs in float32. Carrying on took 16 s against 32 s.
+  - Any edit to those two files invalidates every saved lane. Lanes saved before this change have no key, so reuse starts with the next sweep. `--no-cache` turns it off.
 
 ## Context
 
