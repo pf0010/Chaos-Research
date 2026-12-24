@@ -69,9 +69,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from kolmogorov import DT, LYAPUNOV_TIME, N, RE, STARTS_DIR, Kolmogorov, load_starts
+from kolmogorov import DT, RE, Kolmogorov, flow_dir, flow_facts, load_starts, lyapunov_time
 
-ORBITS_DIR = STARTS_DIR / "orbits"
+
+
+def orbits_dir(re=RE):
+    """Where a Reynolds number's orbits, seeds and scans are; each numbers its orbits from 0."""
+    return flow_dir(re) / "orbits"
+
+
+ORBITS_DIR = orbits_dir()  # Re 40's
 SCAN_EVERY = 10  # steps between kept states in the scan: 0.1 tu
 SCAN_KMAX = 8
 SCAN_MAX_T = 20.0
@@ -491,25 +498,26 @@ def pick_seeds(R, S, dt_keep, min_T=SCAN_MIN_T, max_r=SEED_MAX_R, gap=2.0):
 # -- saving and loading --------------------------------------------------------
 
 
-def next_orbit_path():
-    ORBITS_DIR.mkdir(parents=True, exist_ok=True)
-    taken = [int(p.stem.split("_")[1]) for p in ORBITS_DIR.glob("orbit_*.npz")]
-    return ORBITS_DIR / f"orbit_{(max(taken) + 1 if taken else 0):03d}.npz"
+def next_orbit_path(re=RE):
+    folder = orbits_dir(re)
+    folder.mkdir(parents=True, exist_ok=True)
+    taken = [int(p.stem.split("_")[1]) for p in folder.glob("orbit_*.npz")]
+    return folder / f"orbit_{(max(taken) + 1 if taken else 0):03d}.npz"
 
 
-def orbit_path(name):
-    """An orbit by number (3, "003"), by name ("orbit_003") or by path."""
+def orbit_path(name, re=RE):
+    """An orbit of a Reynolds number by number (3, "003") or by name ("orbit_003"), or any orbit by path."""
     text = str(name)
     if text.isdigit():
-        return ORBITS_DIR / f"orbit_{int(text):03d}.npz"
+        return orbits_dir(re) / f"orbit_{int(text):03d}.npz"
     p = Path(text)
     if p.suffix != ".npz":
-        p = ORBITS_DIR / f"{text}.npz"
+        p = orbits_dir(re) / f"{text}.npz"
     return p
 
 
-def load_orbit(name):
-    p = orbit_path(name)
+def load_orbit(name, re=RE):
+    p = orbit_path(name, re)
     if not p.exists():
         raise SystemExit(f"no orbit at {p}; find one with `.venv/bin/python kolmogorov/orbits_kolmogorov.py converge`")
     with np.load(p) as data:
@@ -545,7 +553,7 @@ class OrbitDistance:
     """
 
     def __init__(self, flow, orbit, kmax=DIST_KMAX, grid=SHIFT_GRID, symmetries=True, keep=DIST_KEEP):
-        orb = load_orbit(orbit) if not isinstance(orbit, dict) else orbit
+        orb = load_orbit(orbit, flow.re) if not isinstance(orbit, dict) else orbit
         if "re" in orb and (float(orb["re"]) != float(flow.re) or int(orb["n"]) != int(flow.n)):
             raise SystemExit(f"{Path(str(orb.get('path', 'the orbit'))).name} is an orbit of the flow at Re "
                              f"{float(orb['re']):g} on {int(orb['n'])}², not of this one (Re {flow.re:g}, {flow.n}²)")
@@ -644,7 +652,7 @@ class OrbitDistance:
 def cmd_scan(args):
     flow = Kolmogorov(re=args.re, dt=args.dt, modes=(), dtype=jnp.float64)
     starts = load_starts(flow.re, flow.n)["omega_hat"]
-    ORBITS_DIR.mkdir(parents=True, exist_ok=True)
+    orbits_dir(args.re).mkdir(parents=True, exist_ok=True)
     all_seeds = []
     for start_index in args.starts:
         t0 = time.time()
@@ -656,12 +664,12 @@ def cmd_scan(args):
             sd.update(start=int(start_index), re=float(flow.re), dt=float(flow.dt))
         # the run's states are 340 MB a 1000 tu: keep only those the seeds start from
         keep = np.asarray(sorted({sd["index"] for sd in seeds}), int)
-        np.savez_compressed(ORBITS_DIR / f"scan_start{start_index}.npz", seed_index=keep, seed_states=states[keep],
+        np.savez_compressed(orbits_dir(args.re) / f"scan_start{start_index}.npz", seed_index=keep, seed_states=states[keep],
                             R=R.astype(np.float32), every=SCAN_EVERY, dt=flow.dt)
         all_seeds += seeds
     # the list is every start's seeds, not this call's: the starts scanned now replace their own (their
     # scan files were just rewritten) and the others' stay, as their scan files do, if they are of this flow
-    path = ORBITS_DIR / "seeds.json"
+    path = orbits_dir(args.re) / "seeds.json"
     if path.exists():
         with open(path) as f:
             earlier = json.load(f)
@@ -720,20 +728,22 @@ def as_orbit(flow, w, T, s, steps):
 
 
 def cmd_converge(args):
-    with open(ORBITS_DIR / "seeds.json") as f:
+    if args.coarse_dt is None:
+        args.coarse_dt = COARSE_DT if args.re == RE else float(flow_facts(args.re).get("dt_max", args.dt))
+    with open(orbits_dir(args.re) / "seeds.json") as f:
         seeds = json.load(f)
     # of this flow: a scan stamps its seeds with its Re and dt (those of before it did are taken as they are)
     seeds = [s for s in seeds if s.get("re", args.re) == args.re and s.get("dt", args.dt) == args.dt]
     seeds = [s for s in seeds if s["T"] <= args.max_T][args.skip : args.skip + args.count]
     flow = Kolmogorov(re=args.re, dt=args.dt, modes=(), dtype=jnp.float64)
     known = []
-    for p in sorted(ORBITS_DIR.glob("orbit_*.npz")):
+    for p in sorted(orbits_dir(args.re).glob("orbit_*.npz")):
         o = load_orbit(p)
         known.append(o)
     scans, tries = {}, []
     for sd in seeds:
         if sd["start"] not in scans:
-            with np.load(ORBITS_DIR / f"scan_start{sd['start']}.npz") as data:
+            with np.load(orbits_dir(args.re) / f"scan_start{sd['start']}.npz") as data:
                 scans[sd["start"]] = dict(zip(data["seed_index"].tolist(), data["seed_states"]))
         tries.append((scans[sd["start"]][sd["index"]], sd["T"], sd["shift"]))
     names = [f"seed {k + args.skip}" for k in range(len(seeds))]
@@ -803,7 +813,7 @@ def cmd_converge(args):
         # a check at half the step: the same orbit, from the same start, with twice the steps
         half = OrbitProblem(flow, 2 * steps)
         _, T2, s2, rel2, _ = newton(half, w, T, s, iters=6, kmax=args.kmax, verbose=False)
-        path = next_orbit_path()
+        path = next_orbit_path(args.re)
         np.savez_compressed(path, omega0=np.asarray(w), T=T, shift=s, steps=steps, residual=rel,
                             multipliers=mult, unstable=unstable, D=D, snaps=snaps, snap_every=SNAP_EVERY,
                             re=flow.re, n=flow.n, dt=T / steps, T_half_dt=T2, shift_half_dt=s2,
@@ -813,7 +823,7 @@ def cmd_converge(args):
         mods = ", ".join(f"{abs(m):.4g}" for m in mult[:6])
         print(f"  {names[i]}: saved {path.name}: T {T:.4f}, s {s:+.4f}, mean D {D[:-1].mean():.4f}, {unstable} unstable "
               f"(|Λ| {mods}), dt/2 gives T {T2:.5f} (residual {rel2:.1e}), template floor {floor:.1e}", flush=True)
-    write_list()
+    write_list(args.re)
 
 
 def orbit_kind(o):
@@ -830,9 +840,9 @@ def unstable_count(o):
     return count_unstable(o["multipliers"], neutral=1 if orbit_kind(o) == "TW" else 2)
 
 
-def write_list():
-    rows = []
-    for p in sorted(ORBITS_DIR.glob("orbit_*.npz")):
+def write_list(re=RE):
+    rows, T_L, folder = [], lyapunov_time(re), orbits_dir(re)
+    for p in sorted(folder.glob("orbit_*.npz")):
         o = load_orbit(p)
         mult = o["multipliers"]
         lead = mult[np.argmax(np.abs(mult))]
@@ -841,15 +851,15 @@ def write_list():
                      "max_D": f"{np.max(o['D']):.5f}",
                      "unstable": unstable_count(o),
                      "lead_multiplier": f"{abs(lead):.4g}",
-                     "T_TL": f"{float(o['T']) / LYAPUNOV_TIME:.4f}",
-                     "growth_per_TL": f"{np.log(abs(lead)) / float(o['T']) * LYAPUNOV_TIME:.4f}",
+                     "T_TL": f"{float(o['T']) / T_L:.4f}",
+                     "growth_per_TL": f"{np.log(abs(lead)) / float(o['T']) * T_L:.4f}",
                      "growth_per_tu": f"{np.log(abs(lead)) / float(o['T']):.4f}",
                      "residual": f"{float(o['residual']):.1e}", "T_half_dt": f"{float(o['T_half_dt']):.5f}",
                      "floor": f"{float(o['floor']):.1e}"})
     if not rows:
         print("no orbits yet")
         return rows
-    with open(ORBITS_DIR / "orbits.csv", "w", newline="") as f:
+    with open(folder / "orbits.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
@@ -857,26 +867,27 @@ def write_list():
 
 
 def cmd_list(args):
-    for r in write_list():
+    for r in write_list(args.re):
         print("  ".join(f"{k} {v}" for k, v in r.items()))
 
 
 def cmd_figure(args):
+    T_L = lyapunov_time(args.re)
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    stats = load_starts(args.re, N)
-    paths = sorted(ORBITS_DIR.glob("orbit_*.npz"))
+    stats = load_starts(args.re)
+    paths = sorted(orbits_dir(args.re).glob("orbit_*.npz"))
     if not paths:
         raise SystemExit("no orbits yet")
     fig, (ax, bx) = plt.subplots(1, 2, figsize=(12, 4.2), gridspec_kw={"width_ratios": [3, 1]}, sharey=True)
     for p in paths:
         o = load_orbit(p)
         D = o["D"]
-        t = np.arange(len(D)) * float(o["dt"]) / LYAPUNOV_TIME
-        ax.plot(t, D, lw=1, label=f"{p.stem[6:]}: T {float(o['T']) / LYAPUNOV_TIME:.2f} T_L, {unstable_count(o)} unst.")
+        t = np.arange(len(D)) * float(o["dt"]) / T_L
+        ax.plot(t, D, lw=1, label=f"{p.stem[6:]}: T {float(o['T']) / T_L:.2f} T_L, {unstable_count(o)} unst.")
     flow = Kolmogorov(re=args.re, modes=(), dtype=jnp.float64)
     D_starts = np.asarray(jax.vmap(flow.dissipation)(jnp.asarray(stats["omega_hat"], flow.cdtype)))
     bx.hist(D_starts, bins=40, orientation="horizontal", color="0.6")
@@ -885,7 +896,7 @@ def cmd_figure(args):
     ax.legend(fontsize=7, ncol=2)
     bx.set_xlabel("saved attractor starts")
     fig.tight_layout()
-    out = ORBITS_DIR / "orbits_D.png"
+    out = orbits_dir(args.re) / "orbits_D.png"
     fig.savefig(out, dpi=130)
     print(out)
 
@@ -908,9 +919,10 @@ def release_rate(q, dt, lo_factor=3.0, hi=0.1):
 
 def cmd_control(args):
     """Hold the flow on an orbit: from perturbed points of it (local) or from attractor starts (capture)."""
+    T_L = lyapunov_time(args.re)
     from kolmogorov_training import Controller, train_receding_horizon
 
-    orb = load_orbit(args.orbit)
+    orb = load_orbit(args.orbit, args.re)
     dtype = jnp.float64 if args.fp64 else jnp.float32
     flow = Kolmogorov(re=args.re, dt=args.dt, dtype=dtype, orbit=args.orbit)
     dist = flow.orbit_distance()
@@ -918,10 +930,10 @@ def cmd_control(args):
     lead = np.max(np.abs(orb["multipliers"]))
     # times from here on are in Lyapunov times, as run_kolmogorov.py's are; the orbit's period
     # and growth come out of Newton in the equations' time units, and are given in both
-    sigma = float(np.log(lead) / T_orb * LYAPUNOV_TIME)  # the orbit's own growth rate, per T_L
-    print(f"orbit {Path(orb['path']).stem}: T {T_orb / LYAPUNOV_TIME:.4f} T_L ({T_orb:.4f} tu), "
+    sigma = float(np.log(lead) / T_orb * T_L)  # the orbit's own growth rate, per T_L
+    print(f"orbit {Path(orb['path']).stem}: T {T_orb / T_L:.4f} T_L ({T_orb:.4f} tu), "
           f"shift {float(orb['shift']):+.4f}, {unstable_count(orb)} unstable, |Λ|max {lead:.4g} "
-          f"(growth {sigma:.4f}/T_L, {sigma / LYAPUNOV_TIME:.4f}/tu), "
+          f"(growth {sigma:.4f}/T_L, {sigma / T_L:.4f}/tu), "
           f"mean D {np.mean(orb['D'][:-1]):.4f}; {flow.describe()}")
 
     key = jax.random.PRNGKey(args.seed)
@@ -964,7 +976,7 @@ def cmd_control(args):
     eps_q = args.eps_q
 
     # the release test: from where the control left each lane, no control at all
-    rel_steps = int(round(args.release * LYAPUNOV_TIME / dt))
+    rel_steps = int(round(args.release * T_L / dt))
     ends = jnp.asarray(run.end, flow.cdtype)
 
     @jax.jit
@@ -981,7 +993,7 @@ def cmd_control(args):
     Rq = np.asarray(release(ends)).T  # (rel_steps, B)
     Rq = np.concatenate([np.asarray(jax.vmap(dist)(ends))[None], Rq])
 
-    dt_TL = dt / LYAPUNOV_TIME
+    dt_TL = dt / T_L
     lanes = []
     for i in range(starts.shape[0]):
         on = q[1:, i] < eps_q
@@ -1014,9 +1026,9 @@ def cmd_control(args):
         return np.array([l[k] for l in lanes])
 
     summary = {
-        "orbit": Path(orb["path"]).stem, "T_TL": T_orb / LYAPUNOV_TIME, "T_tu": T_orb, "growth_rate": sigma,
+        "orbit": Path(orb["path"]).stem, "T_TL": T_orb / T_L, "T_tu": T_orb, "growth_rate": sigma, "re": flow.re, "T_L_tu": T_L,
         "mode": args.mode, "label": label, "release_TL": args.release,
-        "lanes": len(lanes), "duration_TL": args.duration, "periods": args.duration * LYAPUNOV_TIME / T_orb,
+        "lanes": len(lanes), "duration_TL": args.duration, "periods": args.duration * T_L / T_orb,
         "lookahead": args.lookahead, "stride": args.stride, "iters": args.iters, "lam": args.lam,
         "objective": args.objective, "threshold": args.threshold, "softness": args.softness, "obs": args.obs,
         "init": args.init, "lr": lrs,
@@ -1046,7 +1058,7 @@ def cmd_control(args):
     print("summary: " + "  ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in summary.items()
                                   if k != "by_lr"))
 
-    out = ORBITS_DIR / "control"
+    out = orbits_dir(args.re) / "control"
     out.mkdir(parents=True, exist_ok=True)
     stem = (f"{summary['orbit']}_{args.mode}" + (f"_eps{args.eps:g}" if args.mode == "local" else "")
             + f"_la{args.lookahead:g}_lam{args.lam:g}_lr{'-'.join(f'{x:g}' for x in lrs)}_{args.objective}_T{args.duration:g}"
@@ -1082,6 +1094,7 @@ def nearest_orbit_state(flow, orb, dist, omega_hat):
 
 def film_lane(ctrl, run, i, start, orb, dist, Rq, args, stem):
     """A film of one lane: ω controlled, the orbit's nearest point, ω uncontrolled; then the control switched off."""
+    T_L = ctrl.flow.lyapunov_time
     import matplotlib
 
     matplotlib.use("Agg")
@@ -1108,15 +1121,15 @@ def film_lane(ctrl, run, i, start, orb, dist, Rq, args, stem):
     orbit_pics = np.asarray(jax.vmap(flow.vorticity)(orbit_hat))
     phase = np.asarray(phase) * int(orb["snap_every"]) * float(orb["dt"])
 
-    t_on = np.arange(steps + 1) * dt / LYAPUNOV_TIME
-    t_all = np.arange(steps + len(Rq)) * dt / LYAPUNOV_TIME
+    t_on = np.arange(steps + 1) * dt / T_L
+    t_all = np.arange(steps + len(Rq)) * dt / T_L
     q_all = np.concatenate([lane.q[:, 0], Rq[1:]])
     a = lane.a[:-1, 0]
     a_norm = np.sqrt(np.sum(a**2, axis=1))
     # the uncontrolled run's q for the whole film, release included, at the frames' spacing
     free_hats = jnp.fft.rfft2(jnp.asarray(free, flow.dtype)).astype(flow.cdtype)
     Uq_frames = np.asarray(jax.jit(lambda X: jax.lax.map(dist, X, batch_size=16))(free_hats))
-    t_frames = np.arange(len(free)) * every * dt / LYAPUNOV_TIME
+    t_frames = np.arange(len(free)) * every * dt / T_L
     lim = float(np.quantile(np.abs(orbit_pics), 0.995))
     colours = dict(cmap="RdBu_r", vmin=-lim, vmax=lim)
 
@@ -1167,12 +1180,12 @@ def film_lane(ctrl, run, i, start, orb, dist, Rq, args, stem):
     def draw(k):
         for im, fields in zip(images, (controlled, orbit_pics, free)):
             im.set_data(np.asarray(fields[k].T, np.float32))
-        tk = k * every * dt / LYAPUNOV_TIME
+        tk = k * every * dt / T_L
         qmark.set_xdata([tk, tk])
         amark.set_xdata([tk, tk])
         nmark.set_xdata([tk, tk])
         state = "control on" if tk <= t_on[-1] else "control off"
-        header.set_text(f"{Path(orb['path']).stem} (period {T_orb / LYAPUNOV_TIME:.2f} T_L, "
+        header.set_text(f"{Path(orb['path']).stem} (period {T_orb / T_L:.2f} T_L, "
                         f"shift {float(orb['shift']):+.3f}): t = {tk:5.2f} T_L, {state};  "
                         f"q = {q_all[min(k * every, len(q_all) - 1)]:.4f};  orbit phase {phase[k] / T_orb:4.2f} of a period")
         return images + [qmark, amark, nmark, header]
@@ -1221,6 +1234,7 @@ def film_lane(ctrl, run, i, start, orb, dist, Rq, args, stem):
 
 def plot_actions(path, a, dt, modes, summary):
     """Every action component against time, one panel per lane, on a symlog scale (signs and decades both)."""
+    T_L = summary["T_L_tu"]
     import matplotlib
 
     matplotlib.use("Agg")
@@ -1231,7 +1245,7 @@ def plot_actions(path, a, dt, modes, summary):
     cols = min(B, 4)
     rows = -(-B // cols)
     fig, axes = plt.subplots(rows, cols, figsize=(4.2 * cols, 2.8 * rows), sharex=True, sharey=True, squeeze=False)
-    t = np.arange(a.shape[0]) * dt / LYAPUNOV_TIME
+    t = np.arange(a.shape[0]) * dt / T_L
     for i in range(rows * cols):
         ax = axes.flat[i]
         if i >= B:
@@ -1254,13 +1268,14 @@ def plot_actions(path, a, dt, modes, summary):
 
 
 def plot_control(path, q, Uq, a2, Rq, dt, summary):
+    T_L = summary["T_L_tu"]
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     fig, axes = plt.subplots(1, 3, figsize=(15, 4.2))
-    t = np.arange(len(q)) * dt / LYAPUNOV_TIME
+    t = np.arange(len(q)) * dt / T_L
     ax = axes[0]
     for i in range(q.shape[1]):
         ax.semilogy(t, Uq[:, i], color="0.75", lw=0.7)
@@ -1276,7 +1291,7 @@ def plot_control(path, q, Uq, a2, Rq, dt, summary):
     ax.set_ylabel("‖a‖²")
     ax.set_title(f"effort (λ {summary['lam']:g})", fontsize=9)
     ax = axes[2]
-    tr = np.arange(len(Rq)) * dt / LYAPUNOV_TIME
+    tr = np.arange(len(Rq)) * dt / T_L
     for i in range(Rq.shape[1]):
         ax.semilogy(tr, Rq[:, i], color=f"C{i % 10}", lw=0.8)
     q0 = np.nanmedian(Rq[0])
@@ -1303,9 +1318,10 @@ def cmd_reach(args):
     feedback can stabilise it. Reported: |⟨ℓ(t), B_j⟩| over |ℓ(t)|·|B_j|, the fraction of the
     unstable direction a mode lies along, at each phase.
     """
+    T_L = lyapunov_time(args.re)
     from scipy.sparse.linalg import LinearOperator, eigs
 
-    orb = load_orbit(args.orbit)
+    orb = load_orbit(args.orbit, args.re)
     flow = Kolmogorov(re=args.re, dtype=jnp.float64)
     steps, T, s = int(orb["steps"]), float(orb["T"]), float(orb["shift"])
     prob = OrbitProblem(flow, steps)
@@ -1371,13 +1387,13 @@ def cmd_reach(args):
         w_rms = float(np.sqrt(np.mean([float(jnp.sum(P.pack(jnp.asarray(w, flow.cdtype)) ** 2)) for w in orb["snaps"]])))
         a_best = sigma * 0.01 * w_rms / gain.max()
         a_typical = sigma * 0.01 * w_rms / gain.mean()
-        print(f"  to hold q = 0.01 against growth {sigma * LYAPUNOV_TIME:.4f}/T_L: |a| ≈ {a_best:.3g} at the best phase and mode, "
+        print(f"  to hold q = 0.01 against growth {sigma * T_L:.4f}/T_L: |a| ≈ {a_best:.3g} at the best phase and mode, "
               f"{a_typical:.3g} with the mean gain (linear in q: a tenth of that at q = 0.001)")
         table[f"{vals[i]:.4g}"] = rows
         print(f"  Λ = {vals[i]:.4g} (|Λ| {abs(vals[i]):.4g}): |⟨ℓ(t), B_j⟩|/(|ℓ||B_j|), max over the orbit per mode "
               + ", ".join(f"k={m}: {rows[:, j].max():.2e}" for j, m in enumerate(flow.modes))
               + f"; mean over phases {rows.mean():.2e}")
-    out = ORBITS_DIR / "control"
+    out = orbits_dir(args.re) / "control"
     out.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out / f"{Path(orb['path']).stem}_reach.npz", phases=phases * dt, modes=np.asarray(flow.modes),
                         multipliers=vals, **{f"unstable_{n}": r for n, r in enumerate(table.values())})
@@ -1403,8 +1419,9 @@ def main(argv=None):
             p.add_argument("--keep_tol", type=float, default=TOL, help="save orbits with residual under this")
             p.add_argument("--floquet", type=int, default=12)
             p.add_argument("-B", "--batch", type=int, default=64, help="seeds searched at once")
-            p.add_argument("--coarse_dt", type=float, default=COARSE_DT,
-                           help="time step of the first pass over the seeds; 0 for none")
+            p.add_argument("--coarse_dt", type=float, default=None,
+                           help="time step of the first pass over the seeds; 0 for none (default: 0.04 at Re 40, "
+                                "else the largest its setup found a run can take)")
         if name == "reach":
             p.add_argument("-orb", "--orbit", required=True)
             p.add_argument("-k", type=int, default=8, help="adjoint eigenvalues to find")

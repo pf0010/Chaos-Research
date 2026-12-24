@@ -10,8 +10,16 @@
     .venv/bin/python kolmogorov/kolmogorov_measure.py gradcos     # Phase 2: fp32 vs fp64 gradient cosine
     .venv/bin/python kolmogorov/kolmogorov_measure.py gradcheck   # Phase 3: loss change vs prediction, by window
     .venv/bin/python kolmogorov/kolmogorov_measure.py all
+    .venv/bin/python kolmogorov/kolmogorov_measure.py setup -re 60 100 200   # all a new Reynolds number needs
+    .venv/bin/python kolmogorov/kolmogorov_measure.py flows       # the Reynolds numbers set up so far
 
-Each writes plots/kolmogorov/<name>.json and prints a table. `stats` also
+`setup` readies a Reynolds number for every other script here: it picks the
+grid, makes the starts, and measures the Lyapunov time, the statistics and the
+time step. After it, -re is all they need. Any one of the measurements can be
+made again at a Reynolds number with its own -re.
+
+Each writes <name>.json among its Reynolds number's own files (plots/kolmogorov
+for Re 40, plots/kolmogorov/re100 for Re 100) and prints a table. `stats` also
 writes its uncontrolled statistics into the starts file, which is where the
 observation scaling and the uncontrolled baseline are read from later.
 """
@@ -24,15 +32,30 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from kolmogorov import DT, STARTS_DIR, Kolmogorov, load_starts, make_starts, starts_path
+from kolmogorov import (DT, N, RE, STARTS_DIR, Kolmogorov, flow_dir, flow_facts, load_starts, lyapunov_time,
+                        make_starts, save_flow_facts, starts_path)
 
-OUT = STARTS_DIR
-BURST = 0.2
+BURST = 0.2  # what counts as a burst of D at Re 40; at another Reynolds number, D's 95th percentile
+# The grids `setup` tries, coarsest first, and what it asks of one: the enstrophy at the de-aliasing cutoff
+# under this much of the spectrum's peak. Re 40 on 64² has 4e-6 there and Re 100 has 4e-4, whose dissipation,
+# speed and spectrum are 128²'s all the same.
+GRIDS = (64, 96, 128, 192, 256)
+SPECTRUM_TAIL = 1e-3
+SETUP_DTS = (0.005, 0.01, 0.02, 0.025, 0.03, 0.04, 0.05, 0.0625)
 
 
-def _save(name, result):
-    OUT.mkdir(parents=True, exist_ok=True)
-    path = OUT / f"{name}.json"
+def _burst(re, starts=None):
+    if float(re) == RE:
+        return BURST
+    starts = load_starts(re) if starts is None else starts
+    if "D_quantiles" not in starts:
+        raise SystemExit(f"no statistics of D at Re {re:g}: run `stats -re {re:g}` first")
+    return float(starts["D_quantiles"][2])
+
+
+def _save(re, name, result):
+    flow_dir(re).mkdir(parents=True, exist_ok=True)
+    path = flow_dir(re) / f"{name}.json"
     path.write_text(json.dumps(result, indent=2))
     print(f"wrote {path}")
 
@@ -79,10 +102,10 @@ def _batched_series(flow, states, steps, actions=None, every=1, fns=None):
 
 
 def cmd_starts(args):
-    flow = Kolmogorov(dtype=jnp.float64)
+    flow = Kolmogorov(re=args.re, dt=args.dt, dtype=jnp.float64)
     t = time.time()
     states = make_starts(flow, count=args.count, burn=args.burn, seed=0)
-    path = starts_path()
+    path = starts_path(args.re)
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(path, omega_hat=states, burn=args.burn, dt=flow.dt, dtype="float64")
     print(f"{args.count} starts burned in {args.burn} tu (fp64) in {time.time() - t:.0f}s -> {path}")
@@ -98,8 +121,8 @@ def _bursts(D, threshold, dt_record):
 
 
 def cmd_stats(args):
-    flow = Kolmogorov(dtype=jnp.float32 if not args.fp64 else jnp.float64)
-    starts = load_starts()
+    flow = Kolmogorov(re=args.re, dt=args.dt, dtype=jnp.float32 if not args.fp64 else jnp.float64)
+    starts = load_starts(args.re)
     states = jnp.asarray(starts["omega_hat"][: args.lanes], flow.cdtype)
     steps = int(round(args.time / flow.dt))
     fns = {
@@ -111,11 +134,12 @@ def cmd_stats(args):
     _, rec = _batched_series(flow, states, steps, fns=fns)
     elapsed = time.time() - t
     D = rec["D"]  # (steps, lanes)
-    T_L = args.lyapunov_time
+    T_L = args.lyapunov_time or lyapunov_time(args.re)
+    q = np.quantile(D, [0.5, 0.9, 0.95, 0.99])
+    burst = _burst(args.re, {"D_quantiles": q})
 
     lane_mean, lane_std = D.mean(0), D.std(0)
-    onsets, frac = _bursts(D, BURST, flow.dt)
-    q = np.quantile(D, [0.5, 0.9, 0.95, 0.99])
+    onsets, frac = _bursts(D, burst, flow.dt)
     result = {
         "flow": flow.describe(),
         "lanes": int(D.shape[1]),
@@ -129,7 +153,7 @@ def cmd_stats(args):
         "lane_mean_range": [float(lane_mean.min()), float(lane_mean.max())],
         "lane_std_range": [float(lane_std.min()), float(lane_std.max())],
         "quiet_lanes(std<0.01)": int((lane_std < 0.01).sum()),
-        "burst_threshold": BURST,
+        "burst_threshold": burst,
         "frac_time_above_burst": float(frac.mean()),
         "burst_onsets_per_lane": float(onsets.mean()),
         "T_L_between_bursts": float(args.time / T_L / max(onsets.mean(), 1e-9)),
@@ -151,20 +175,20 @@ def cmd_stats(args):
         extra["D_quantiles"] = q
         merged = dict(starts)
         merged.update(extra)
-        np.savez(starts_path(), **merged)
-        print(f"wrote obs statistics into {starts_path()}")
-        np.save(OUT / "stats_D.npy", D[:: 10].astype(np.float32))
+        np.savez(starts_path(args.re), **merged)
+        print(f"wrote obs statistics into {starts_path(args.re)}")
+        np.save(flow_dir(args.re) / "stats_D.npy", D[:: 10].astype(np.float32))
 
     for k, v in result.items():
         print(f"  {k:28s} {v}")
-    _save("stats" + ("_fp64" if args.fp64 else ""), result)
+    _save(args.re, "stats" + ("_fp64" if args.fp64 else ""), result)
 
 
 def cmd_lyapunov(args):
     """Benettin: twin trajectories, renormalised every `tau` time units."""
     dtype = jnp.float64 if not args.fp32 else jnp.float32
-    flow = Kolmogorov(dtype=dtype)
-    starts = load_starts()
+    flow = Kolmogorov(re=args.re, dt=args.dt, dtype=dtype)
+    starts = load_starts(args.re)
     base = jnp.asarray(starts["omega_hat"][: args.lanes], flow.cdtype)
     eps = 1e-7 if dtype == jnp.float64 else 1e-3
     key = jax.random.PRNGKey(1)
@@ -215,22 +239,24 @@ def cmd_lyapunov(args):
     for k, v in result.items():
         if k != "per_lane":
             print(f"  {k:28s} {v}")
-    _save("lyapunov" + ("_fp32" if args.fp32 else ""), result)
+    _save(args.re, "lyapunov" + ("_fp32" if args.fp32 else ""), result)
+    if args.re != RE:
+        save_flow_facts(args.re, lyapunov_time=float(f"{result['lyapunov_time']:.3g}"))
 
 
 def cmd_dt(args):
     """Stability and accuracy against dt, from attractor starts."""
-    starts = load_starts()
+    starts = load_starts(args.re)
     rows = []
 
     # accuracy: one time unit against a dt = 0.001 reference, fp64
-    ref_flow = Kolmogorov(dt=1e-3, dtype=jnp.float64)
+    ref_flow = Kolmogorov(re=args.re, dt=1e-3, dtype=jnp.float64)
     s0 = jnp.asarray(starts["omega_hat"][:8], ref_flow.cdtype)
     ref = jax.jit(jax.vmap(lambda s: ref_flow.rollout(s, 1000)))(s0)
     norm = jax.vmap(lambda s: jnp.sqrt(ref_flow.mean_square(s)))
 
     for dt in args.dts:
-        flow32 = Kolmogorov(dt=dt, dtype=jnp.float32)
+        flow32 = Kolmogorov(re=args.re, dt=dt, dtype=jnp.float32)
         steps = int(round(args.time / dt))
         states = jnp.asarray(starts["omega_hat"][: args.lanes], flow32.cdtype)
         t = time.time()
@@ -245,7 +271,7 @@ def cmd_dt(args):
             "D_max": float(np.nanmax(D[:, finite])) if finite.any() else None,
             "seconds": time.time() - t,
         }
-        flow64 = Kolmogorov(dt=dt, dtype=jnp.float64)
+        flow64 = Kolmogorov(re=args.re, dt=dt, dtype=jnp.float64)
         k = int(round(1.0 / dt))
         if abs(k * dt - 1.0) < 1e-9:
             got = jax.jit(jax.vmap(lambda s: flow64.rollout(s, k)))(s0)
@@ -253,12 +279,22 @@ def cmd_dt(args):
         rows.append(row)
         print("  " + "  ".join(f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}" for k, v in row.items()), flush=True)
 
-    _save("dt", {"time": args.time, "rows": rows})
+    _save(args.re, "dt", {"time": args.time, "rows": rows})
+    # what a run can take: the largest tried that is a fifth under the largest every lane stayed finite at,
+    # which at Re 40 is the 0.04 its controlled runs have been held to
+    stable = [r["dt"] for r in sorted(rows, key=lambda r: r["dt"]) if r["finite_lanes"] == r["lanes"]]
+    if not stable:
+        raise SystemExit(f"no time step tried is stable at Re {args.re:g}; try smaller ones with --dts")
+    fit = [dt for dt in stable if dt <= 0.8 * max(stable) + 1e-12]
+    dt = max(fit) if fit else 0.8 * max(stable)
+    print(f"  uncontrolled, stable to {max(stable):g}; largest to run with: {dt:g}")
+    if args.re != RE:
+        save_flow_facts(args.re, dt_max=dt)
 
 
 def cmd_constant(args):
     """Constant actions from attractor starts: mean and max D, and time below thresholds."""
-    starts = load_starts()
+    starts = load_starts(args.re)
     cases = [
         ("none", [0, 0, 0, 0], True),
         ("a1=-0.1", [-0.1, 0, 0, 0], True),
@@ -282,7 +318,7 @@ def cmd_constant(args):
     D_none = None
 
     for fixed in (True, False):
-        flow = Kolmogorov(dtype=jnp.float32, fix_control=fixed)
+        flow = Kolmogorov(re=args.re, dtype=jnp.float32, fix_control=fixed)
         group = [c for c in cases if c[2] == fixed]
         actions = jnp.asarray(np.repeat([c[1] for c in group], lanes, axis=0), flow.dtype)
         states = jnp.asarray(np.tile(starts["omega_hat"][:lanes], (len(group), 1, 1)), flow.cdtype)
@@ -316,7 +352,7 @@ def cmd_constant(args):
     for r in rows:
         print(f"  {r['case']:24s} {r['mean_D']:8.4f} {r['max_D']:8.4f} {r['max_D_incl_transient']:9.4f} "
               f"{r['frac_below_0.2']:6.3f} {r['frac_below_median_uncontrolled']:6.3f}")
-    _save("constant", {"lanes": lanes, "time": args.time, "skip": args.skip, "median_uncontrolled": median, "rows": rows})
+    _save(args.re, "constant", {"lanes": lanes, "time": args.time, "skip": args.skip, "median_uncontrolled": median, "rows": rows})
 
 
 def cmd_preburst(args):
@@ -331,16 +367,15 @@ def cmd_preburst(args):
     """
     from collections import deque
 
-    from kolmogorov import LYAPUNOV_TIME
-
-    flow = Kolmogorov(dtype=jnp.float32)
-    starts = load_starts()
+    T_L = lyapunov_time(args.re)
+    flow = Kolmogorov(re=args.re, dtype=jnp.float32)
+    starts = load_starts(args.re)
     states = jnp.asarray(starts["omega_hat"], flow.cdtype)
     lanes = states.shape[0]
     chunk = args.chunk
-    lead = int(round(args.lead * LYAPUNOV_TIME / flow.dt))
-    total = int(round(args.time * LYAPUNOV_TIME / flow.dt)) // chunk * chunk
-    thr = args.threshold
+    lead = int(round(args.lead * T_L / flow.dt))
+    total = int(round(args.time * T_L / flow.dt)) // chunk * chunk
+    thr = _burst(args.re) if args.threshold is None else args.threshold
 
     @jax.jit
     def advance(states):
@@ -385,7 +420,7 @@ def cmd_preburst(args):
     omega = np.stack([found[i][0] for i in order])
     lead_steps = np.array([found[i][1] for i in order])
     np.savez(
-        starts_path(start_set="preburst"),
+        starts_path(args.re, start_set="preburst"),
         omega_hat=omega,
         source=np.array(order),
         lead_steps=lead_steps,
@@ -394,25 +429,25 @@ def cmd_preburst(args):
         threshold=thr,
         dt=flow.dt,
     )
-    lead_tl = lead_steps * flow.dt / LYAPUNOV_TIME
+    lead_tl = lead_steps * flow.dt / T_L
     result = {
         "found": len(found),
         "kept": len(order),
-        "searched_T_L": (c + 1) * chunk * flow.dt / LYAPUNOV_TIME,
+        "searched_T_L": (c + 1) * chunk * flow.dt / T_L,
         "lead_T_L_range": [float(lead_tl.min()), float(lead_tl.max())],
         "D_start_range": [float(min(found[i][3] for i in order)), float(max(found[i][3] for i in order))],
         "seconds": time.time() - t0,
-        "path": str(starts_path(start_set="preburst")),
+        "path": str(starts_path(args.re, start_set="preburst")),
     }
     for k, v in result.items():
         print(f"  {k:20s} {v}")
-    _save("preburst", result)
+    _save(args.re, "preburst", result)
 
 
 def _law_and_lanes(flow, controller, lanes, scale, seed=0):
     from kolmogorov_training import init_params
 
-    starts = load_starts()
+    starts = load_starts(flow.re)
     states = jnp.asarray(starts["omega_hat"][:lanes], flow.cdtype)
     params = init_params(jax.random.PRNGKey(seed), lanes, flow.num_modes, controller.obs_dim, scale=scale,
                          dtype=flow.dtype)
@@ -436,7 +471,7 @@ def cmd_bench(args):
     rows = []
     window = args.window
     for dtype in (jnp.float32, jnp.float64):
-        flow = Kolmogorov(dtype=dtype)
+        flow = Kolmogorov(re=args.re, dtype=dtype)
         for chunk in args.chunks:
             ctrl = Controller(flow, window=window, chunk=None if chunk == 0 else chunk)
             for batch in args.batches:
@@ -470,7 +505,7 @@ def cmd_bench(args):
                 rows.append(row)
                 print("  " + "  ".join(f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}"
                                        for k, v in row.items()), flush=True)
-    _save("bench", {"window_T_L": window, "rows": rows})
+    _save(args.re, "bench", {"window_T_L": window, "rows": rows})
 
 
 def cmd_gradcos(args):
@@ -481,7 +516,7 @@ def cmd_gradcos(args):
     for window in args.windows:
         grads = {}
         for dtype in (jnp.float64, jnp.float32):
-            flow = Kolmogorov(dtype=dtype)
+            flow = Kolmogorov(re=args.re, dtype=dtype)
             ctrl = Controller(flow, window=window)
             states, params = _law_and_lanes(flow, ctrl, args.lanes, scale=args.scale)
             if dtype == jnp.float32:
@@ -499,7 +534,7 @@ def cmd_gradcos(args):
                "cos": [float(c) for c in cos]}
         rows.append(row)
         print(f"  window {window:g} T_L: cosine median {row['cos_median']:.4f}, min {row['cos_min']:.4f}", flush=True)
-    _save("gradcos", {"lanes": args.lanes, "scale": args.scale, "rows": rows})
+    _save(args.re, "gradcos", {"lanes": args.lanes, "scale": args.scale, "rows": rows})
 
 
 def cmd_gradcheck(args):
@@ -512,7 +547,7 @@ def cmd_gradcheck(args):
 
     rows = []
     dtype = jnp.float32 if args.fp32 else jnp.float64
-    flow = Kolmogorov(dtype=dtype)
+    flow = Kolmogorov(re=args.re, dtype=dtype)
     for window in args.windows:
         ctrl = Controller(flow, window=window)
         states, params = _law_and_lanes(flow, ctrl, args.lanes, scale=args.scale)
@@ -534,7 +569,88 @@ def cmd_gradcheck(args):
             print(f"  window {window:4g} T_L  eta {eta:<6g} actual/predicted median {row['ratio_median']:+.3f} "
                   f"IQR [{row['ratio_iqr'][0]:+.2f}, {row['ratio_iqr'][1]:+.2f}]  "
                   f"decreased {row['frac_decreased']:.2f}  |g| {row['grad_norm_median']:.3g}", flush=True)
-    _save("gradcheck" + ("_fp32" if args.fp32 else ""), {"lanes": args.lanes, "scale": args.scale, "rows": rows})
+    _save(args.re, "gradcheck" + ("_fp32" if args.fp32 else ""), {"lanes": args.lanes, "scale": args.scale, "rows": rows})
+
+
+def _probe_grid(re, n, dt, lanes=16, burn=100.0, span=100.0):
+    """A short uncontrolled run on one grid: (every lane stayed finite, mean D, the enstrophy at the de-aliasing
+    cutoff over the spectrum's peak)."""
+    flow = Kolmogorov(re=re, n=n, dt=dt, modes=(), dtype=jnp.float32)
+    states = jax.vmap(flow.random_state)(jax.random.split(jax.random.PRNGKey(0), lanes))
+    every = int(round(1.0 / dt))
+
+    @jax.jit
+    def run(states):
+        def lane(s):
+            s = flow.rollout(s, int(round(burn / dt)))
+
+            def body(s, _):
+                s = flow.rollout(s, every)
+                return s, (flow.dissipation(s), jnp.abs(s) ** 2 * flow.weight)
+
+            _, (D, P) = jax.lax.scan(body, s, None, length=int(span))
+            return D, P.mean(0)
+
+        D, P = jax.vmap(lane)(states)
+        return D, P.mean(0)
+
+    D, P = (np.asarray(x) for x in run(states))
+    shell = np.round(np.sqrt(np.asarray(flow.k2))).astype(int)
+    spectrum = np.bincount(shell.ravel(), P.ravel())
+    return bool(np.isfinite(D).all()), float(D.mean()), float(spectrum[n // 3 - 1] / spectrum[1:].max())
+
+
+def cmd_setup(args):
+    """Everything a new Reynolds number needs, for each one given."""
+    for re in args.re:
+        if re == RE:
+            print(f"Re {RE:g} is the module's own and needs no setup")
+            continue
+        t0 = time.time()
+        print(f"== Re {re:g}", flush=True)
+        dt, n, tried = args.dt, args.grid, []
+        for grid in (GRIDS if n is None else (n,)):
+            finite, D, tail = _probe_grid(re, grid, dt)
+            while not finite and dt > 1e-3:  # the step, not the grid: smaller from here on
+                dt /= 2
+                finite, D, tail = _probe_grid(re, grid, dt)
+            tried.append({"n": grid, "dt": dt, "mean_D": D, "tail": tail})
+            print(f"  {grid}² at dt {dt:g}: mean D {D:.4f}, spectrum at the cutoff {tail:.1e} of its peak", flush=True)
+            if not finite:
+                raise SystemExit(f"the flow at Re {re:g} on {grid}² does not stay finite down to dt {dt:g}")
+            if tail < SPECTRUM_TAIL:
+                n = grid
+                break
+        if n is None:
+            raise SystemExit(f"Re {re:g} is not resolved on {GRIDS[-1]}² (its spectrum must fall to {SPECTRUM_TAIL:g} "
+                             f"of its peak by the cutoff); --grid names one to use anyway")
+        save_flow_facts(re, n=n, grids_tried=tried, dt_measured=dt)
+        dts = [d for d in SETUP_DTS] + ([] if dt in SETUP_DTS else [dt])
+        for name, extra in (("starts", ["--count", str(args.count), "--dt", str(dt)]), ("lyapunov", ["--dt", str(dt)]),
+                            ("stats", ["--lanes", str(args.count), "--time", str(args.time), "--dt", str(dt)]),
+                            ("dt", ["--dts", *map(str, sorted(dts))])):
+            print(f"-- {name}", flush=True)
+            globals()[f"cmd_{name}"](args.parser.parse_args([name, "-re", str(re), *extra]))
+        print(f"Re {re:g} is ready, in {time.time() - t0:.0f}s\n", flush=True)
+    cmd_flows(args)
+
+
+def cmd_flows(args):
+    """The Reynolds numbers set up so far, and what each runs on."""
+    print(f"{'Re':>6s} {'grid':>5s} {'T_L (tu)':>9s} {'largest dt':>10s} {'mean D':>8s} {'95% D':>7s} {'orbits':>7s}")
+    for re in sorted([RE] + [float(p.parent.name[2:]) for p in STARTS_DIR.glob("re*/flow.json")]):
+        facts = {"dt_max": 0.04, **flow_facts(re)} if re == RE else flow_facts(re)
+        path = starts_path(re)
+        starts = load_starts(re) if path.exists() else {}
+        orbits = len(list((flow_dir(re) / "orbits").glob("orbit_*.npz")))
+
+        def cell(value, form):
+            return "-" if value is None else format(value, form)
+
+        q95 = float(starts["D_quantiles"][2]) if "D_quantiles" in starts else None
+        mean = float(starts["D_mean"]) if "D_mean" in starts else None
+        print(f"{re:6g} {facts.get('n', N):5d} {cell(facts.get('lyapunov_time'), '.3g'):>9s} "
+              f"{cell(facts.get('dt_max'), 'g'):>10s} {cell(mean, '.4f'):>8s} {cell(q95, '.3f'):>7s} {orbits:7d}")
 
 
 if __name__ == "__main__":
@@ -548,7 +664,7 @@ if __name__ == "__main__":
     p = sub.add_parser("stats")
     p.add_argument("--lanes", type=int, default=256)
     p.add_argument("--time", type=float, default=1000.0)
-    p.add_argument("--lyapunov_time", type=float, default=8.0)
+    p.add_argument("--lyapunov_time", type=float, default=None, help="time units (default: the one measured)")
     p.add_argument("--fp64", action="store_true")
 
     p = sub.add_parser("lyapunov")
@@ -572,7 +688,8 @@ if __name__ == "__main__":
     p.add_argument("--count", type=int, default=64)
     p.add_argument("--lead", type=float, default=1.5, help="Lyapunov times before the burst")
     p.add_argument("--time", type=float, default=60.0, help="longest search per lane, Lyapunov times")
-    p.add_argument("--threshold", type=float, default=BURST)
+    p.add_argument("--threshold", type=float, default=None,
+                   help="D a burst crosses (default: 0.2 at Re 40, else D's 95th percentile)")
     p.add_argument("--chunk", type=int, default=50)
 
     p = sub.add_parser("bench")
@@ -594,12 +711,27 @@ if __name__ == "__main__":
     p.add_argument("--fp32", action="store_true")
 
     sub.add_parser("all")
+
+    p = sub.add_parser("setup")
+    p.add_argument("-re", "--re", type=float, nargs="+", required=True, help="Reynolds numbers")
+    p.add_argument("--grid", type=int, default=None, help="grid points a side (default: the coarsest that resolves it)")
+    p.add_argument("--dt", type=float, default=DT, help="time step to measure at (default: %(default)s)")
+    p.add_argument("--count", type=int, default=256, help="starts")
+    p.add_argument("--time", type=float, default=1000.0, help="time units each start runs for the statistics")
+    p.set_defaults(parser=parser)
+    sub.add_parser("flows")
+
+    for name, p in sub.choices.items():
+        if name not in ("setup", "flows"):
+            p.add_argument("-re", "--re", type=float, default=RE)
+        if name in ("starts", "stats", "lyapunov"):
+            p.add_argument("--dt", type=float, default=DT)
     args = parser.parse_args()
 
     if args.cmd == "all":
         for name in ("starts", "stats", "lyapunov", "dt", "constant"):
             print(f"== {name}")
-            sub_args = parser.parse_args([name])
+            sub_args = parser.parse_args([name, "-re", str(args.re)])
             globals()[f"cmd_{name}"](sub_args)
     else:
         globals()[f"cmd_{args.cmd}"](args)

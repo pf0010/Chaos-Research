@@ -927,6 +927,88 @@ def test_the_time_step_is_a_parameter():
         assert c.seg == int(1.5 * per) and duration_steps(25, c.window, c.seg) == 25 * per
 
 
+def _another_reynolds_number(check, re=100.0, **facts):
+    """Run `check` with a Reynolds number set up in a folder of its own, away from the real ones."""
+    import tempfile
+    from pathlib import Path
+
+    import kolmogorov
+
+    kept = kolmogorov.STARTS_DIR
+    with tempfile.TemporaryDirectory() as root:
+        kolmogorov.STARTS_DIR = Path(root)
+        kolmogorov.flow_facts.cache_clear()
+        try:
+            kolmogorov.save_flow_facts(re, **{"n": 32, "lyapunov_time": 3.2, **facts})
+            check(Path(root))
+        finally:
+            kolmogorov.STARTS_DIR = kept
+            kolmogorov.flow_facts.cache_clear()
+
+
+def test_a_reynolds_number_runs_on_its_own_grid_and_lyapunov_time():
+    """What setup measured of a Reynolds number is what a flow at it uses, and Re 40's constants stay as they were."""
+    from kolmogorov import LYAPUNOV_TIME, N, grid_for, lyapunov_time, starts_path
+    from kolmogorov_training import Controller, reach_time, window_steps
+    from orbits_kolmogorov import next_orbit_path, orbit_path
+
+    def check(root):
+        flow = Kolmogorov(re=100, dt=0.02)
+        assert flow.n == 32 and flow.lyapunov_time == 3.2 and Kolmogorov(re=100, n=16).n == 16
+        ones = {"obs_speed_mean": np.zeros(64), "obs_speed_std": np.ones(64)}
+        assert Controller(flow, window=2.0, chunk=20, obs_stats=ones).seg == 320  # 2 × 3.2 / 0.02
+        assert Controller(Kolmogorov(dt=0.02), window=2.0, chunk=20, obs_stats=ones).seg == 800
+        assert starts_path(100) == root / "re100" / "starts_re100_n32.npz"
+        assert starts_path() == root / "starts_re40_n64.npz"
+        assert orbit_path(3, 100) == root / "re100" / "orbits" / "orbit_003.npz"
+        assert next_orbit_path(100).name == "orbit_000.npz" and orbit_path(3) == root / "orbits" / "orbit_003.npz"
+        # one not set up runs on the usual grid, which is how it is measured, but has no Lyapunov time to count in
+        assert grid_for(70) == N and Kolmogorov(re=70).n == N
+        try:
+            lyapunov_time(70)
+        except SystemExit as err:
+            assert "setup -re 70" in str(err)
+        else:
+            raise AssertionError("a Reynolds number never measured must say so")
+
+    _another_reynolds_number(check)
+    assert Kolmogorov().n == N and Kolmogorov().lyapunov_time == LYAPUNOV_TIME == lyapunov_time(40)
+    assert window_steps(1.0, 0.01, 20) == 800 and window_steps(1.0, 0.01, 20, 3.2) == 320
+    D = np.array([[1.0], [1.0], [0.0]])
+    assert np.isclose(reach_time(D, 0.5, 0.1)[0], 0.2 / 8) and np.isclose(reach_time(D, 0.5, 0.1, T_L=3.2)[0], 0.2 / 3.2)
+
+
+def test_the_threshold_on_D_follows_the_reynolds_number():
+    """Left out, D* and its softness are the constants at Re 40 and the measured statistics anywhere else."""
+    from kolmogorov import starts_path
+    from kolmogorov_training import DEFAULT_SOFTNESS, DEFAULT_THRESHOLD, measure_defaults
+
+    def check(root):
+        np.savez(starts_path(100), omega_hat=np.zeros((1, 32, 17), complex), D_std=0.02893,
+                 D_quantiles=np.array([0.081, 0.129, 0.15104, 0.189]))
+        assert measure_defaults("D", re=100) == (0.151, 0.0289)
+        assert measure_defaults("D") == (DEFAULT_THRESHOLD, DEFAULT_SOFTNESS)
+
+    _another_reynolds_number(check)
+
+
+def test_a_saved_orbit_lane_knows_its_reynolds_number():
+    """Two Reynolds numbers both have an orbit 0: a lane's data must tell them apart."""
+    import sweep_kolmogorov
+    from orbits_kolmogorov import orbit_path
+
+    def check(root):
+        for re, value in ((40, 1.0), (100, 2.0)):
+            orbit_path(0, re).parent.mkdir(parents=True, exist_ok=True)
+            np.savez(orbit_path(0, re), snaps=np.full((2, 4, 3), value, complex))
+        sweep_kolmogorov._ORBIT_DATA.clear()
+        first = sweep_kolmogorov.orbit_data("0"), sweep_kolmogorov.orbit_data("0", 100.0)
+        assert first[0] != first[1] and first == (sweep_kolmogorov.orbit_data("0"), sweep_kolmogorov.orbit_data("0", 100.0))
+
+    _another_reynolds_number(check)
+    sweep_kolmogorov._ORBIT_DATA.clear()
+
+
 def test_success_is_on_the_objectives_side():
     from kolmogorov_training import series_metrics, throttle_amplitude, throttle_sign
 

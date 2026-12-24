@@ -32,7 +32,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
-from kolmogorov import ACTION_BOUND, LYAPUNOV_TIME, POINT, STARTS_DIR  # noqa: E402
+from kolmogorov import ACTION_BOUND, POINT, STARTS_DIR  # noqa: E402
 from kolmogorov_training import (  # noqa: E402
     KBY_NAME,
     KPARAMS,
@@ -75,7 +75,7 @@ def _good(now, values):
     return now > q_star
 
 
-def _task(lane, values, uncontrolled_D, uncontrolled_q, throttle):
+def _task(flow, lane, values, uncontrolled_D, uncontrolled_q, throttle):
     """What the task panels draw: the measure's three series, the event's step, and how they are scored."""
     q = lane.series()[:, 0]
     Uq = uncontrolled_D if uncontrolled_q is None else uncontrolled_q
@@ -84,7 +84,8 @@ def _task(lane, values, uncontrolled_D, uncontrolled_q, throttle):
     event = None
     if values.get("objective", "below") == "event":
         event = duration_steps(values["event"], values["lookahead"], lane.seg)
-    how = dict(objective=values.get("objective", "below"), softness=values.get("softness"), event_step=event)
+    how = dict(objective=values.get("objective", "below"), softness=values.get("softness"), event_step=event,
+               T_L=flow.lyapunov_time)
     return q, Uq, Tq, event, how
 
 
@@ -150,11 +151,11 @@ def plot_run_summary(flow, lane, values, uncontrolled_D, throttle=None, snaps=No
 
     dt = flow.dt
     steps = int(lane.steps[0])
-    t = np.arange(steps + 1) * dt / LYAPUNOV_TIME
+    t = np.arange(steps + 1) * dt / flow.lyapunov_time
     D = lane.D[:, 0]
     a = lane.a[:, 0]
     dstar = values["threshold"]
-    q, Uq, Tq, event, how = _task(lane, values, uncontrolled_D, uncontrolled_q, throttle)
+    q, Uq, Tq, event, how = _task(flow, lane, values, uncontrolled_D, uncontrolled_q, throttle)
     m = lane_metrics(D, a[:-1], dstar, dt, uncontrolled_D, q=q, uncontrolled_q=Uq, **how)
     of_D = values.get("measure", "D") == "D"
 
@@ -216,7 +217,7 @@ def plot_run_summary(flow, lane, values, uncontrolled_D, throttle=None, snaps=No
     h = lane.history[:, 0]
     iters = lane.iters
     windows = np.arange(len(h) // iters)
-    tw = windows * lane.stride * dt / LYAPUNOV_TIME
+    tw = windows * lane.stride * dt / flow.lyapunov_time
     ax.plot(tw, h[::iters, 0], color="0.6", lw=1, label="loss, first iteration")
     ax.plot(tw, h[iters - 1 :: iters, 0], color="C0", lw=1, label="loss, last iteration")
     ax.set_xlim(t[0], t[-1])
@@ -258,16 +259,16 @@ def animate_run(flow, lane, values, uncontrolled_D, frames, uncontrolled_frames,
     a mixing run) every `frame_every` steps from the start, (F, n, n) each. Written as an mp4 where
     ffmpeg is installed and as a gif where it is not; returns the path.
 
-    Of `flow` only dt and modes are read, so a sweep drawing in other processes
+    Of `flow` only dt, modes and lyapunov_time are read, so a sweep drawing in other processes
     can hand over a stand-in that pickles.
     """
     from matplotlib import animation
 
     dt = flow.dt
     steps = int(lane.steps[0])
-    t = np.arange(steps + 1) * dt / LYAPUNOV_TIME
+    t = np.arange(steps + 1) * dt / flow.lyapunov_time
     a = lane.a[:, 0]
-    q, Uq, Tq, event, _ = _task(lane, values, uncontrolled_D, uncontrolled_q, throttle)
+    q, Uq, Tq, event, _ = _task(flow, lane, values, uncontrolled_D, uncontrolled_q, throttle)
     symbol = star(values)[0]
     count = min(len(frames), len(uncontrolled_frames), steps // frame_every + 1)
     at = np.arange(count) * frame_every  # the step each frame shows

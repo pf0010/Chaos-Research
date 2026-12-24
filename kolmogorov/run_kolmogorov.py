@@ -87,7 +87,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from kolmogorov import LYAPUNOV_TIME, MEASURES, STARTS_DIR, check_seeds, load_starts, make_flow
+from kolmogorov import MEASURES, check_seeds, load_starts, make_flow, flow_dir
 from kolmogorov_training import (
     DEFAULT_CHUNK,
     KBY_NAME,
@@ -198,13 +198,15 @@ def main(argv=None):
     parser.add_argument("-fe", "--frame_every", type=int, default=10,
                         help="steps between animation frames; must divide -st (default: %(default)s)")
     parser.add_argument("-fps", "--fps", type=int, default=30, help="animation frames a second (default: %(default)s)")
-    parser.add_argument("-o", "--out_dir", default=str(STARTS_DIR / "run"))
+    parser.add_argument("-o", "--out_dir", default=None,
+                        help="where figures go (default: run/ among the Reynolds number's own files)")
     parser.add_argument("-s", "--save", action="store_true")
     parser.add_argument("--fp64", action="store_true")
     parser.add_argument("-zero", "--zero", action="store_true",
                         help="zero law and zero learning rate: the stitched run is the uncontrolled one")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
+    args.out_dir = args.out_dir or str(flow_dir(args.re) / "run")
 
     if args.threshold is None or args.softness is None:
         q_star, soft = measure_defaults(args.measure, tuple(args.point), args.re)
@@ -259,12 +261,13 @@ def main(argv=None):
     lane = run.lane(0)
     steps = int(lane.steps[0])
     print(f"trained {run.windows[0]} windows in {elapsed:.0f}s "
-          f"({elapsed / (steps * flow.dt / LYAPUNOV_TIME):.0f} s per T_L)")
+          f"({elapsed / (steps * flow.dt / flow.lyapunov_time):.0f} s per T_L)")
     if run.dead[0] >= 0:
         print(f"the run went non-finite in window {run.dead[0] + 1}")
 
     U, Uq = (x[:, 0] for x in ctrl.free_series(start[None], steps))
-    how = dict(objective=args.objective, softness=args.softness, event_step=event_step(values, ctrl))
+    how = dict(objective=args.objective, softness=args.softness, event_step=event_step(values, ctrl),
+               T_L=flow.lyapunov_time)
     m = lane_metrics(lane.D[:, 0], lane.a[:-1, 0], args.threshold, flow.dt, U, q=lane.q[:, 0],
                      uncontrolled_q=Uq, **how)
 
@@ -319,7 +322,7 @@ def main(argv=None):
         idx = run.snap_windows * ctrl.stride
         # the figure's stills are the same windows whether or not every window was kept
         keep = (idx <= steps) & (run.snap_windows % still_every == 0)
-        tc = idx[keep] * flow.dt / LYAPUNOV_TIME
+        tc = idx[keep] * flow.dt / flow.lyapunov_time
         wc = np.stack([np.asarray(flow.picture(jnp.asarray(s[0]))) for s in run.snaps[keep]])
         wu = frames[1][idx[keep] // args.frame_every] if frames else uncontrolled_states_at(flow, start, idx[keep])
         snaps = ((tc, wc), (tc, wu))

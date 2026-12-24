@@ -10,6 +10,12 @@
     .venv/bin/python kolmogorov/sweep_kolmogorov.py -sw seed=0:15:1 -sw lam=0.01,0.1,1 -obj max   # raise ⟨ω²⟩ instead
     .venv/bin/python kolmogorov/sweep_kolmogorov.py -sw seed=0:15:1 -sw obj=below,above -sw q=D,peak
     .venv/bin/python kolmogorov/sweep_kolmogorov.py -sw seed=0:15:1 -sw lam=0.1,0.3,1 -q mix -obj min  # mix a drop of dye
+    .venv/bin/python kolmogorov/sweep_kolmogorov.py -sw re=40,60,100 -sw seed=0:15:1 -dt 0.02   # Reynolds numbers
+
+A Reynolds number other than 40 is set up once first, by `kolmogorov_measure.py
+setup -re 60 100`: that chooses its grid and measures its Lyapunov time, which
+is what -la, -T and -te are counted in. -dt is one for the whole sweep unless
+swept, so it has to suit the largest Re (`kolmogorov_measure.py flows`).
 
 As sweep.py, with the Kolmogorov parameters (kolmogorov_training.KPARAMS):
 start (seed), λ, learning rate, q*, softness, event time and gradient clip (-gc)
@@ -107,7 +113,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from kolmogorov import MEASURES, ROOT, check_seeds, load_starts, make_flow
+from kolmogorov import MEASURES, RE, ROOT, check_seeds, load_starts, make_flow
 from kolmogorov_training import (
     DEFAULT_CHUNK,
     KBATCHABLE,
@@ -172,7 +178,7 @@ def code_fingerprint():
 _ORBIT_DATA = {}
 
 
-def orbit_data(orbit):
+def orbit_data(orbit, re=RE):
     """Of the orbit a -q orbit lane is measured from: its snapshots, which are the measure's templates,
     and the code that makes a distance of them.
 
@@ -184,15 +190,16 @@ def orbit_data(orbit):
     import orbits_kolmogorov
 
     named = not isinstance(orbit, dict)
-    if named and orbit in _ORBIT_DATA:
-        return _ORBIT_DATA[orbit]
-    orb = orbits_kolmogorov.load_orbit(orbit) if named else orbit
+    # each Reynolds number numbers its own orbits
+    if named and (float(re), orbit) in _ORBIT_DATA:
+        return _ORBIT_DATA[float(re), orbit]
+    orb = orbits_kolmogorov.load_orbit(orbit, re) if named else orbit
     h = hashlib.sha256()
     h.update(np.ascontiguousarray(np.asarray(orb["snaps"])).tobytes())
     with open(orbits_kolmogorov.__file__, "rb") as f:
         h.update(f.read())
     if named:
-        _ORBIT_DATA[orbit] = h.digest()
+        _ORBIT_DATA[float(re), orbit] = h.digest()
     return h.digest()
 
 
@@ -208,7 +215,7 @@ def lane_data(start, controller):
     for array in (start, controller.obs_mean, controller.obs_std):
         h.update(np.ascontiguousarray(np.asarray(array)).tobytes())
     if controller.measure == "orbit":
-        h.update(orbit_data(controller.flow.orbit))
+        h.update(orbit_data(controller.flow.orbit, controller.flow.re))
     return h.hexdigest()[:16]
 
 
@@ -365,6 +372,7 @@ class FlowCard:
 
     def __init__(self, flow):
         self.dt, self.modes, self.text = flow.dt, flow.modes, flow.describe()
+        self.lyapunov_time = flow.lyapunov_time
 
     def describe(self):
         return self.text
@@ -505,7 +513,7 @@ class Films:
         t0 = time.time()
         flow = controller.flow
         # all the drawing reads of the flow, and unlike the flow it pickles
-        light = types.SimpleNamespace(dt=flow.dt, modes=flow.modes)
+        light = types.SimpleNamespace(dt=flow.dt, modes=flow.modes, lyapunov_time=flow.lyapunov_time)
 
         def count(lane):
             return int(lane[1].steps[0]) // self.every
@@ -637,7 +645,8 @@ def train_group(shape, lanes, args, lane_dir=None, name_keys=None, films=None, c
                 if point is not longest(lanes[keys[lo + i]]):
                     # only the film needs the states, and it is of the longest
                     cut = cut._replace(snaps=None, snap_windows=None)
-                how = dict(objective=values["objective"], softness=v["softness"], event_step=event_step(point, ctrl))
+                how = dict(objective=values["objective"], softness=v["softness"], event_step=event_step(point, ctrl),
+                           T_L=flow.lyapunov_time)
                 m = lane_metrics(cut.D[:, 0], cut.a[:-1, 0], v["threshold"], flow.dt, U[: steps + 1, i],
                                  q=cut.q[:, 0], uncontrolled_q=Uq[: steps + 1, i], **how)
                 m["dead"] = int(cut.dead[0])

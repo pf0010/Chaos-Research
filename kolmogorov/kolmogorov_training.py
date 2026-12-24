@@ -64,7 +64,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from kolmogorov import DT, LYAPUNOV_TIME, MEASURES, N, POINT, RE, Kolmogorov, load_starts
+from kolmogorov import DT, LYAPUNOV_TIME, MEASURES, POINT, RE, Kolmogorov, load_starts
 
 DEFAULT_ITERS = 3
 DEFAULT_STRIDE = 50  # steps: T_L/16 at dt = 0.01
@@ -96,9 +96,9 @@ def soft_step(z):
     return 0.5 * (1 + jnp.tanh(z))
 
 
-def window_steps(window, dt, chunk):
-    """A window of `window` Lyapunov times in steps, a whole number of chunks."""
-    raw = window * LYAPUNOV_TIME / dt
+def window_steps(window, dt, chunk, T_L=LYAPUNOV_TIME):
+    """A window of `window` Lyapunov times in steps, a whole number of chunks. `T_L` is one in time units."""
+    raw = window * T_L / dt
     if chunk is None:
         return max(1, int(round(raw)))
     return max(1, int(round(raw / chunk))) * chunk
@@ -127,7 +127,7 @@ def obs_scaling(flow, kind, stats=None):
 
 
 @functools.lru_cache(maxsize=None)
-def measure_statistics(measure, point=POINT, re=RE, n=N, orbit=None):
+def measure_statistics(measure, point=POINT, re=RE, n=None, orbit=None):
     """(mean, std, 95th percentile) of a measure over the saved attractor starts.
 
     The starts are independent states of the uncontrolled flow, so this is its
@@ -143,15 +143,22 @@ def measure_statistics(measure, point=POINT, re=RE, n=N, orbit=None):
     return float(q.mean()), float(q.std()), float(np.quantile(q, 0.95))
 
 
-def measure_defaults(measure, point=POINT, re=RE, n=N):
+def measure_defaults(measure, point=POINT, re=RE, n=None):
     """(q*, softness) when none is given: the uncontrolled 95th percentile and standard deviation.
 
-    For D these are the constants the controller has always used, which are
-    the same two statistics of the long uncontrolled run; for the other
-    measures they are read off the saved starts, to three figures.
+    For D at Re 40 these are the constants the controller has always used,
+    which are the same two statistics of the long uncontrolled run, and at
+    another Reynolds number the statistics themselves; for the other measures
+    they are read off the saved starts. To three figures.
     """
     if measure == "D":
-        return DEFAULT_THRESHOLD, DEFAULT_SOFTNESS
+        if float(re) == RE:
+            return DEFAULT_THRESHOLD, DEFAULT_SOFTNESS
+        stats = load_starts(re, n)
+        if "D_quantiles" not in stats:
+            raise SystemExit(f"no statistics of D at Re {float(re):g}; run `.venv/bin/python kolmogorov/kolmogorov_measure.py "
+                             f"stats -re {float(re):g}`")
+        return float(f"{float(stats['D_quantiles'][2]):.3g}"), float(f"{float(stats['D_std']):.3g}")
     if measure == "mix":  # of a dye the saved starts do not carry: there is no uncontrolled distribution to read
         return MIX_THRESHOLD, MIX_SOFTNESS
     if measure == "orbit":  # the attractor's distribution says how rarely it is near the orbit, not what near is
@@ -238,7 +245,7 @@ class Controller:
         self._q = flow.measure_fn(measure, self.point)
         self.window = float(window)
         self.chunk = chunk
-        self.seg = window_steps(window, flow.dt, chunk)
+        self.seg = window_steps(window, flow.dt, chunk, flow.lyapunov_time)
         self.M = self.seg if chunk is None else min(chunk, self.seg)
         self.K = self.seg // self.M
         self.stride = int(stride)
@@ -782,17 +789,18 @@ def _wanted(D, threshold, objective="below", softness=None):
     raise ValueError(f"unknown objective {objective!r}; known: {', '.join(OBJECTIVES)}")
 
 
-def reach_time(D, threshold, dt, objective="below", softness=None):
+def reach_time(D, threshold, dt, objective="below", softness=None, T_L=LYAPUNOV_TIME):
     """Lyapunov times until the series is first where the objective wants it, per lane; nan if it never is.
 
     Counted from the first step, as success is: the start isn't the controller's.
+    `T_L` is a Lyapunov time in time units.
     """
     good = _wanted(D, threshold, objective, softness)[1:]
-    first = (np.argmax(good, axis=0) + 1) * dt / LYAPUNOV_TIME
+    first = (np.argmax(good, axis=0) + 1) * dt / T_L
     return np.where(good.any(0), first, np.nan)
 
 
-def burst_rate(D, threshold, dt, steps=None):
+def burst_rate(D, threshold, dt, steps=None, T_L=LYAPUNOV_TIME):
     """Upward crossings of D* per Lyapunov time, per lane, over its own `steps` (as success).
 
     A non-finite D counts as above D*, so a lane that blows up from below it
@@ -804,7 +812,7 @@ def burst_rate(D, threshold, dt, steps=None):
     own = _own(D, steps)
     above = ~(D <= thr)
     onsets = (above[1:] & ~above[:-1] & own[1:]).sum(0)
-    span = own.sum(0) * dt / LYAPUNOV_TIME
+    span = own.sum(0) * dt / T_L
     return onsets / np.maximum(span, 1e-12)
 
 
@@ -868,7 +876,7 @@ def _parse_orbit(text):
         return ""
     stem = text[len("orbit_"):] if text.startswith("orbit_") else text
     if not stem.isdigit():
-        raise SystemExit(f"-orb takes an orbit's number (plots/kolmogorov/orbits/orbit_NNN.npz); got {text!r}")
+        raise SystemExit(f"-orb takes an orbit's number (NNN of its Reynolds number's orbits/orbit_NNN.npz); got {text!r}")
     return str(int(stem))
 
 
@@ -1045,7 +1053,8 @@ def throttle_sign(objective, threshold=None, uncontrolled_mean=None, measure="D"
     return 1.0
 
 
-def series_metrics(D, threshold, dt, q=None, objective="below", softness=None, event_step=None, prefix=""):
+def series_metrics(D, threshold, dt, q=None, objective="below", softness=None, event_step=None, prefix="",
+                   T_L=LYAPUNOV_TIME):
     """The columns one trajectory is scored by: the controlled run's, or with a `prefix` a baseline's.
 
     `D` is the dissipation along the lane's own steps and `q` the measure the
@@ -1058,11 +1067,11 @@ def series_metrics(D, threshold, dt, q=None, objective="below", softness=None, e
     q = D if q is None else np.asarray(q).reshape(-1, 1)
     out = {
         "success": float(success(q, threshold, objective=objective, softness=softness)[0]),
-        "burst_rate": float(burst_rate(q, threshold, dt)[0]),
+        "burst_rate": float(burst_rate(q, threshold, dt, T_L=T_L)[0]),
         "mean_D": float(np.nanmean(D[1:])),
         "mean_q": float(np.nanmean(q[1:])),
         "max_q": float(np.nanmax(q[1:])),
-        "reach": float(reach_time(q, threshold, dt, objective, softness)[0]),
+        "reach": float(reach_time(q, threshold, dt, objective, softness, T_L)[0]),
         "final_q": float(q[-1, 0]),
         # a baseline that blew up: its other columns are of the run up to then, or meaningless
         "dead": int(not (np.isfinite(D).all() and np.isfinite(q).all())),
@@ -1074,14 +1083,15 @@ def series_metrics(D, threshold, dt, q=None, objective="below", softness=None, e
 
 def lane_metrics(lane_D, lane_a, threshold, dt, uncontrolled_D=None, throttle_D=None, throttle_amplitude=None,
                  *, objective="below", softness=None, event_step=None, q=None, uncontrolled_q=None,
-                 throttle_q=None):
+                 throttle_q=None, T_L=LYAPUNOV_TIME):
     """The csv's result columns for one lane (arrays over its own steps).
 
     The `q` series are the measure the objective is about, beside each D; left
     out, the measure is D. `threshold` is q* in the measure's units.
+    `T_L` is the flow's Lyapunov time, which the times and rates are counted in.
     """
     eff = effort_summary(lane_a.reshape(-1, 1, lane_a.shape[-1]))
-    how = dict(objective=objective, softness=softness, event_step=event_step)
+    how = dict(objective=objective, softness=softness, event_step=event_step, T_L=T_L)
     own = series_metrics(lane_D, threshold, dt, q, **how)
     own.pop("dead")  # the run's own is the window it went non-finite in, which the trainer knows
     out = {

@@ -42,6 +42,7 @@ leading axis: HydroGym calls `irfftn` without `axes`, which would transform
 across the batch too.
 """
 
+import json
 import os
 import sys
 import types
@@ -117,12 +118,56 @@ DYE_SCHMIDT = 1.0
 # Measured 2026-11-22 by kolmogorov_measure.py (plots/kolmogorov/*.json), Re 40,
 # 64², fixed numerics. DT: stable to 0.0625 (1 of 16 lanes blew up there, all
 # at 0.08), and 1.5e-7 relative error per time unit against dt = 0.001.
-# LYAPUNOV_EXP: 0.1257 ± 0.0028 (32 lanes × 550 tu, fp64, Benettin).
+# LYAPUNOV_EXP: 0.1257 ± 0.0028 (32 lanes × 550 tu, fp64, Benettin). These are
+# Re 40's; another Reynolds number has its own (lyapunov_time, grid_for).
 DT = 0.01
 LYAPUNOV_EXP = 0.125
 LYAPUNOV_TIME = 1 / LYAPUNOV_EXP
 
 STARTS_DIR = ROOT / "plots" / "kolmogorov"
+
+
+def flow_dir(re=RE):
+    """Where a Reynolds number's own files are kept: its starts, statistics and orbits. Re 40's, the first, are
+    at the top of plots/kolmogorov and the others' in a folder each, re100 for Re 100."""
+    return STARTS_DIR if float(re) == RE else STARTS_DIR / f"re{float(re):g}"
+
+
+@lru_cache(maxsize=64)
+def flow_facts(re=RE):
+    """What `kolmogorov_measure.py setup` measured of the flow at a Reynolds number (its flow.json): the grid it is
+    run on, `n`, and its Lyapunov time in time units, `lyapunov_time`. Empty for one not set up."""
+    if float(re) == RE:
+        return {"n": N, "lyapunov_time": LYAPUNOV_TIME}
+    path = flow_dir(re) / "flow.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def save_flow_facts(re, **facts):
+    """Add to a Reynolds number's flow.json, and forget what was read of it."""
+    if float(re) == RE:
+        raise ValueError(f"Re {RE:g}'s grid and Lyapunov time are constants of this module")
+    path = flow_dir(re) / "flow.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({**flow_facts(re), "re": float(re), **facts}, indent=2))
+    flow_facts.cache_clear()
+
+
+def _set_up_first(re, what):
+    raise SystemExit(f"no {what} for Re {float(re):g}; measure it with "
+                     f"`.venv/bin/python kolmogorov/kolmogorov_measure.py setup -re {float(re):g}`")
+
+
+def grid_for(re=RE):
+    """The grid a Reynolds number is run on: the one its setup chose, 64 where nothing has been chosen."""
+    return int(flow_facts(re).get("n", N))
+
+
+def lyapunov_time(re=RE):
+    """The Lyapunov time at a Reynolds number, in time units: what a lookahead or a duration is counted in."""
+    if "lyapunov_time" not in flow_facts(re):
+        _set_up_first(re, "Lyapunov time")
+    return float(flow_facts(re)["lyapunov_time"])
 
 
 def real_dtype(dtype):
@@ -291,7 +336,7 @@ class Kolmogorov:
     def __init__(
         self,
         re=RE,
-        n=N,
+        n=None,
         dt=DT,
         modes=MODES,
         fix_grid=True,
@@ -308,7 +353,8 @@ class Kolmogorov:
         if shipped:
             fix_grid = fix_dealias = fix_control = False
 
-        self.re, self.n, self.dt = float(re), int(n), float(dt)
+        # the grid is the Reynolds number's own unless one is named
+        self.re, self.n, self.dt = float(re), int(grid_for(re) if n is None else n), float(dt)
         self.modes = tuple(int(k) for k in modes)
         self.fix_grid, self.fix_dealias, self.fix_control = fix_grid, fix_dealias, fix_control
         self.dtype = real_dtype(dtype)
@@ -341,6 +387,12 @@ class Kolmogorov:
     @property
     def num_modes(self):
         return len(self.modes)
+
+    @property
+    def lyapunov_time(self):
+        """This flow's Lyapunov time in time units, looked up when asked for: a flow can be made, and has to be to
+        measure it, before it is known."""
+        return lyapunov_time(self.re)
 
     def describe(self):
         fixes = [name for name, on in (("grid", self.fix_grid), ("dealias", self.fix_dealias),
@@ -687,6 +739,10 @@ class DyedKolmogorov:
     def num_modes(self):
         return len(self.modes)
 
+    @property
+    def lyapunov_time(self):
+        return self.bare.lyapunov_time
+
     def describe(self):
         return f"{self.bare.describe()}, dye Sc {self.schmidt:g}, drop σ {self.drop_radius:g}·2π"
 
@@ -803,21 +859,21 @@ def _flow(dyed, settings):
 START_SETS = ("attractor", "preburst")
 
 
-def starts_path(re=RE, n=N, start_set="attractor"):
+def starts_path(re=RE, n=None, start_set="attractor"):
     """The attractor set also holds the uncontrolled statistics (observation
     scaling); the pre-burst set is states ~1.5 T_L before an uncontrolled burst."""
     suffix = "" if start_set == "attractor" else f"_{start_set}"
-    return STARTS_DIR / f"starts_re{int(round(re))}_n{n}{suffix}.npz"
+    return flow_dir(re) / f"starts_re{float(re):g}_n{grid_for(re) if n is None else n}{suffix}.npz"
 
 
-def load_starts(re=RE, n=N, start_set="attractor"):
+def load_starts(re=RE, n=None, start_set="attractor"):
     """A saved start set, with whatever was stored beside it."""
     if start_set not in START_SETS:
         raise SystemExit(f"unknown start set {start_set!r}; known: {', '.join(START_SETS)}")
     path = starts_path(re, n, start_set)
     if not path.exists():
         cmd = "starts" if start_set == "attractor" else start_set
-        raise SystemExit(f"no starts at {path}; make them with `.venv/bin/python kolmogorov/kolmogorov_measure.py {cmd}`")
+        raise SystemExit(f"no starts at {path}; make them with `.venv/bin/python kolmogorov/kolmogorov_measure.py {cmd}{'' if float(re) == RE else f' -re {float(re):g}'}`")
     with np.load(path) as data:
         return {k: data[k] for k in data.files}
 
@@ -833,7 +889,7 @@ def check_seeds(seeds, count, start_set="attractor"):
         raise SystemExit(f"seed {bad[0]} out of range: {count} {start_set} starts saved (0 to {count - 1})")
 
 
-def start_state(seed, re=RE, n=N, dtype=jnp.float32, start_set="attractor"):
+def start_state(seed, re=RE, n=None, dtype=jnp.float32, start_set="attractor"):
     """Start `seed` from a saved set."""
     starts = load_starts(re, n, start_set)["omega_hat"]
     check_seeds([seed], len(starts), start_set)
