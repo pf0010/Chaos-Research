@@ -9,6 +9,7 @@
     python run_control.py -sg -s               # ∂L/∂state through the window
     python run_control.py -gt                  # the gradient along the trajectory
     python run_control.py -lgh 8               # loss-gradient vs. horizon
+    python run_control.py --kernel             # train on the cpu kernel, no autograd
 
 A lookahead window of -la Lyapunov times slides along a run of -T Lyapunov
 times, -st steps at a time (default 1). At each position it trains its own feedback law
@@ -137,6 +138,13 @@ if __name__ == "__main__":
         "--no_graph", "--no-graph", dest="no_graph", action="store_true"
     )
     flags.add_argument(
+        "--kernel",
+        action="store_true",
+        help="take each window's loss and gradient from window_kernel.py: one "
+        "compiled loop on the cpu in float64 instead of autograd, the same "
+        "numbers to roundoff and a hundred times faster. Needs numba",
+    )
+    flags.add_argument(
         "-npe",
         "--no_penalize_effort",
         action="store_true",
@@ -169,6 +177,9 @@ if __name__ == "__main__":
         "state and control",
     )
     args = parser.parse_args()
+
+    if args.kernel and args.device == "cuda":
+        parser.error("--kernel runs on the cpu; drop it or --device cuda")
 
     integrator = euler_step if args.euler else rk4_step
     penalize_effort = not args.no_penalize_effort
@@ -208,10 +219,11 @@ if __name__ == "__main__":
             effort_weight=args.effort_weight,
             integrator=integrator,
             record_params=args.state_gradient,
-            device=args.device,
+            device="cpu" if args.kernel else args.device,
             dtype=torch.float64 if args.fp64 else None,
             use_graph=not args.no_graph,
             law_seed=law_seed(seed),
+            kernel=args.kernel,
         )
 
         shared = dict(

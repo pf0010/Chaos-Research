@@ -33,6 +33,7 @@ same number either way. See kernels.py.
     python sweep.py -np                         # skip the success plot at the end
     python sweep.py -sc                         # just replot the latest sweep
     python sweep.py --device cpu                # or --fp64, or --no-graph
+    python sweep.py --kernel                    # train on the cpu kernel, no autograd
     python sweep.py --dry-run                   # print the plan, run nothing
 
 An axis is NAME=start:stop:step (inclusive of stop) or NAME=v1,v2,v3, where
@@ -286,7 +287,7 @@ def lanes_of(group):
     return list(lanes.values())
 
 
-def train_group(group, device, dtype, use_graph):
+def train_group(group, device, dtype, use_graph, kernel=False):
     """Train one batch of receding-horizon runs: (values, run, success, action) per point.
 
     Each lane is trained once, to the longest duration in the group, and
@@ -337,6 +338,7 @@ def train_group(group, device, dtype, use_graph):
         # lanes sharing a seed differ only in what was swept
         law_seed=[law_seed(values["seed"]) for values in heads],
         verbose=True,
+        kernel=kernel,
     )
 
     return [
@@ -539,6 +541,14 @@ if __name__ == "__main__":
         help="skip CUDA graph capture (it is what makes the launch overhead go "
         "away; turn it off to compare, or if capture upsets a driver)",
     )
+    parser.add_argument(
+        "--kernel",
+        action="store_true",
+        help="take each window's loss and gradient from window_kernel.py: one "
+        "compiled loop on the cpu in float64 instead of autograd, the same "
+        "numbers to roundoff and a hundred times faster, with every lane "
+        "integrating its own window only. Needs numba",
+    )
 
     # None means "leave at default", which is what lets a clash with a swept
     # axis be caught
@@ -617,6 +627,16 @@ if __name__ == "__main__":
     )
     flags.add_argument("--dry_run", "--dry-run", action="store_true", dest="dry_run")
     args = parser.parse_args()
+
+    if args.kernel:
+        if args.device == "cuda":
+            parser.error("--kernel runs on the cpu; drop it or --device cuda")
+
+        # found out here rather than after a sweep directory has been claimed
+        try:
+            import numba  # noqa: F401
+        except ImportError:
+            raise SystemExit("--kernel needs numba: pip install numba") from None
 
     if args.success_csv is not None:
         plot_csv(args.success_csv or latest_sweep_csv(), save=args.save)
@@ -697,15 +717,17 @@ if __name__ == "__main__":
 
     from kernels import default_dtype, resolve_device
 
-    device = resolve_device(args.device)
+    # the kernel is a cpu loop in float64 whatever else the machine has
+    device = "cpu" if args.kernel else resolve_device(args.device)
     import torch
 
-    dtype = torch.float64 if args.fp64 else default_dtype(device)
-    use_graph = not args.no_graph
+    dtype = torch.float64 if args.fp64 or args.kernel else default_dtype(device)
+    use_graph = not args.no_graph and not args.kernel
 
     print(
         f"training on {device} in {str(dtype).split('.')[-1]}"
         + (", CUDA graph captured" if use_graph and device == "cuda" else "")
+        + (", forward-sensitivity kernel (no autograd)" if args.kernel else "")
     )
 
     manifest_path = os.path.join(sweep_dir, "manifest.json")
@@ -720,6 +742,7 @@ if __name__ == "__main__":
             "device": device,
             "dtype": str(dtype).split(".")[-1],
             "cuda_graph": use_graph and device == "cuda",
+            "kernel": args.kernel,
         },
     )
 
@@ -729,7 +752,7 @@ if __name__ == "__main__":
 
     for n, group in enumerate(groups, start=1):
         at = time.monotonic()
-        results = train_group(group, device, dtype, use_graph)
+        results = train_group(group, device, dtype, use_graph, args.kernel)
         elapsed = time.monotonic() - at
         successes = [success for _, _, success, _ in results]
 

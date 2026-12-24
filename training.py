@@ -16,6 +16,11 @@ independent policies then train in one set of kernels instead of B sets, which
 is what makes a sweep worth putting on a GPU at all -- see kernels.py for why
 a single 3-component state emphatically is not.
 
+With `kernel` the receding-horizon loop takes each window's loss and gradient
+from window_kernel.py instead: the same numbers to roundoff, by carrying the
+state's derivative with respect to the law's four parameters along the
+rollout, in one compiled loop on the CPU with no autograd at all.
+
 The effort penalty is on by default: without it nothing bounds `u`, and the
 law that comes back "works" by shoving impossibly hard on x. `penalize_effort`
 is kept because a run can still ask for the task term alone (`-npe`, `reg=0`)
@@ -728,6 +733,7 @@ def train_receding_horizon(
     law_seed=None,
     record_params=False,
     verbose=False,
+    kernel=False,
 ):
     """Receding-horizon control: a window sliding along `duration`, a law per position.
 
@@ -757,7 +763,16 @@ def train_receding_horizon(
     The first law is `init` if given. Otherwise it is drawn, lane by lane from
     `law_seed` -- one seed per lane, so a run repeats and a lane starts from the
     same law alone as in a batch -- or from the global torch RNG without it.
+
+    `kernel` trains every window with window_kernel.KernelTrainer rather than
+    WindowTrainer: the same loss and the same gradient to roundoff, from one
+    compiled loop on the CPU in float64 instead of autograd, a hundred times
+    faster or more. It needs numba, and `device` and `dtype` left alone or set
+    to what it runs in; `use_graph` then has nothing to capture.
     """
+    if kernel and (device not in (None, "auto", "cpu") or dtype not in (None, torch.float64)):
+        raise ValueError("the kernel runs on the cpu in float64; leave device and dtype unset, or drop kernel")
+
     unit = LYAPUNOV_EXP * DT
     windows_lt = np.broadcast_to(np.asarray(window, dtype=float), (batch,))
     # in steps rather than Lyapunov times, so a duration that is a multiple of the
@@ -799,19 +814,35 @@ def train_receding_horizon(
 
     init_w, init_b = (np.asarray(p, dtype=float).copy() for p in init)
 
-    trainer = WindowTrainer(
-        batch=batch,
-        horizon=seg * unit,
-        effort_horizon=None,
-        iters=iters,
-        effort_weight=effort_weight,
-        penalize_effort=penalize_effort,
-        integrator=integrator,
-        device=device,
-        dtype=dtype,
-        use_graph=use_graph,
-        record_params=record_params,
-    )
+    if kernel:
+        # imported here so that only a run that asks for the kernel needs numba
+        from window_kernel import KernelTrainer
+
+        trainer = KernelTrainer(
+            batch=batch,
+            horizon=seg * unit,
+            iters=iters,
+            effort_weight=effort_weight,
+            penalize_effort=penalize_effort,
+            integrator=integrator,
+            record_params=record_params,
+            softness=SOFTNESS,
+            u_ref=U_REF,
+        )
+    else:
+        trainer = WindowTrainer(
+            batch=batch,
+            horizon=seg * unit,
+            effort_horizon=None,
+            iters=iters,
+            effort_weight=effort_weight,
+            penalize_effort=penalize_effort,
+            integrator=integrator,
+            device=device,
+            dtype=dtype,
+            use_graph=use_graph,
+            record_params=record_params,
+        )
     # a slide has thousands of windows, and a line each would bury the log
     report_every = max(1, n // 100)
 
@@ -908,6 +939,7 @@ def train_receding_prefixes(
     law_seed=None,
     record_params=False,
     verbose=False,
+    kernel=False,
 ):
     """Receding-horizon runs of several durations, trained as one.
 
@@ -940,6 +972,7 @@ def train_receding_prefixes(
         law_seed=law_seed,
         record_params=record_params,
         verbose=verbose,
+        kernel=kernel,
     )
 
     windows_lt = np.broadcast_to(np.asarray(window, dtype=float), (batch,))
@@ -1012,11 +1045,12 @@ def train_policy(
     dtype=None,
     use_graph=True,
     law_seed=None,
+    kernel=False,
 ):
     """One receding-horizon run, as a batch of one: its RecedingRun, batch axis dropped.
 
     `law_seed` seeds the first law, so the run repeats; without it the law is
-    drawn from the global torch RNG.
+    drawn from the global torch RNG. `kernel` is train_receding_horizon's.
     """
     return train_receding_horizon(
         state0=state0,
@@ -1035,6 +1069,7 @@ def train_policy(
         law_seed=None if law_seed is None else [law_seed],
         record_params=record_params,
         verbose=verbose,
+        kernel=kernel,
     ).lane(0)
 
 

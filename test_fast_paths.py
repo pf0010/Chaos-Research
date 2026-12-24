@@ -943,6 +943,145 @@ def test_graph_reuse_across_windows_matches_eager():
     assert np.array_equal(np.isnan(graphed.traj), np.isnan(eager.traj))
 
 
+try:
+    import numba  # noqa: F401
+
+    NUMBA = True
+except ImportError:
+    NUMBA = False
+
+
+def test_kernel_gradient_is_the_autograd_gradient():
+    """The kernel's loss and gradient are backpropagation's, term by term.
+
+    Four lanes in one call, each with its own window, start, law and penalty,
+    and each held to its own taped rollout, under both integrators. The kernel
+    carries d(state)/d(law) forwards where autograd walks the tape backwards,
+    so the two share no code past the formulas, and agree to roundoff.
+    """
+    if not NUMBA:
+        print("  (skipped: numba not installed)")
+        return
+
+    from lorenz import rollout_torch
+    from training import SOFTNESS, U_REF, effort_penalty, task_loss
+    from window_kernel import window_loss_grad
+
+    rng = np.random.default_rng(3)
+    steps = np.array([40, 221, 90, 133])
+    state0 = np.array([random_attractor_state(np.random.default_rng(seed)) for seed in range(4)])
+    w = rng.normal(0, 0.3, (4, 3))
+    b = rng.normal(0, 0.5, 4)
+    lam = np.array([0.05, 0.07, 0.1, 0.15])
+
+    for integrator in (rk4_step, euler_step):
+        task, penalty, grad_task, grad_penalty = window_loss_grad(
+            state0, w, b, steps, lam, integrator is rk4_step, True, DT, float(SOFTNESS), U_REF
+        )
+
+        for i in range(4):
+            params = (torch.tensor(w[i], requires_grad=True), torch.tensor(b[i], requires_grad=True))
+            traj = rollout_torch(
+                state0[i], lambda s: linear_policy(params, s), steps=int(steps[i]), integrator=integrator
+            )
+            terms = (task_loss(traj), lam[i] * effort_penalty(traj, params))
+
+            for value, grad, term in zip((task[i], penalty[i]), (grad_task[i], grad_penalty[i]), terms):
+                dw, db = torch.autograd.grad(term, params, retain_graph=True)
+                want = np.append(dw.numpy(), db.item())
+
+                assert abs(value - term.item()) <= 1e-12 * abs(term.item()), (i, value, term.item())
+                assert np.abs(grad - want).max() <= 1e-9 * np.abs(want).max(), (i, grad, want)
+
+    # with the penalty's gradient switched off its value is still there to log
+    _, logged, _, zero = window_loss_grad(state0, w, b, steps, lam, True, False, DT, float(SOFTNESS), U_REF)
+
+    assert np.array_equal(zero, np.zeros((4, 4)))
+    assert (logged > 0).all()
+
+
+def test_kernel_run_is_the_autograd_run():
+    """A receding-horizon run on the kernel is the run autograd trains, to roundoff.
+
+    Everything the loop hands back is compared, records and padding included:
+    the two trainers sit behind one interface, so a difference in what either
+    does with a start, a law, a rate or a reset would show in the laws.
+    """
+    if not NUMBA:
+        print("  (skipped: numba not installed)")
+        return
+
+    cases = (
+        # lanes of different windows, rates and penalties, on overlapping
+        # windows that carry Adam, with a last law applied for a short stride
+        dict(
+            batch=3,
+            window=[0.3, 0.2, 0.25],
+            duration=0.6,
+            stride=5,
+            iters=3,
+            learning_rate=[0.05, 0.02, 0.08],
+            effort_weight=[0.07, 0.1, 0.15],
+        ),
+        # back-to-back windows, so Adam starts afresh on each; euler; the task
+        # alone, with the penalty only logged; the laws recorded as they train
+        dict(
+            batch=2,
+            window=0.25,
+            duration=0.6,
+            stride=55,
+            iters=4,
+            penalize_effort=False,
+            integrator=euler_step,
+            record_params=True,
+        ),
+        # two lanes whose runs are 221 and 220 steps: the second sits out the
+        # last window at a learning rate of zero
+        dict(batch=2, window=[0.33, 0.1], duration=1.0, stride=22, iters=1),
+    )
+
+    for case in cases:
+        batch = case["batch"]
+        starts = [random_attractor_state(np.random.default_rng(seed)) for seed in range(batch)]
+        init = tuple(p.detach() for p in init_policy_params(batch, seeds=range(batch)))
+        common = dict(state0=starts, init=init, **case)
+
+        taped = train_receding_horizon(device="cpu", dtype=torch.float64, use_graph=False, **common)
+        kernel = train_receding_horizon(kernel=True, **common)
+
+        assert kernel.windows.tolist() == taped.windows.tolist()
+        assert kernel.steps.tolist() == taped.steps.tolist()
+
+        for field in ("w", "b", "traj", "u", "history", "grad_norm", "starts", "params_seen"):
+            mine, theirs = getattr(kernel, field), getattr(taped, field)
+
+            if theirs is None:
+                assert mine is None, field
+                continue
+
+            assert mine.shape == theirs.shape, (field, mine.shape, theirs.shape)
+            # nan past a lane's own duration, in both
+            assert np.array_equal(np.isnan(mine), np.isnan(theirs)), field
+            assert np.nanmax(np.abs(mine - theirs)) < 1e-9, (field, np.nanmax(np.abs(mine - theirs)))
+
+
+def test_kernel_says_what_it_cannot_run():
+    """The kernel is float64 on the cpu, under rk4 or euler; anything else is refused, not approximated."""
+    small = dict(window=0.1, duration=0.1, stride=22, iters=1, kernel=True)
+    refused = [dict(device="cuda"), dict(dtype=torch.float32)]
+
+    if NUMBA:
+        refused.append(dict(integrator=lambda state, control: (state, state)))
+
+    for bad in refused:
+        try:
+            train_receding_horizon(**small, **bad)
+        except ValueError:
+            continue
+
+        raise AssertionError(f"kernel=True with {bad} should have been refused")
+
+
 if __name__ == "__main__":
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
 
@@ -950,4 +1089,8 @@ if __name__ == "__main__":
         print(f"{test.__name__} ...")
         test()
 
-    print(f"\n{len(tests)} passed" + ("" if CUDA else " (CUDA tests skipped)"))
+    print(
+        f"\n{len(tests)} passed"
+        + ("" if CUDA else " (CUDA tests skipped)")
+        + ("" if NUMBA else " (kernel tests skipped: no numba)")
+    )
