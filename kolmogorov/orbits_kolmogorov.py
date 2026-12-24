@@ -76,6 +76,7 @@ SHIFT_GRID = 32
 DIST_KEEP = 64  # templates refined and measured in full, of all that the shift grid ranks; 0 for every one
 NEWTON_SHIFT = 3  # Newton steps on each template's shift after the grid search
 TOL = 1e-10
+STALL = 5  # Newton steps: a residual that falls by under 1% over this many is going nowhere
 
 
 # -- packing: the Newton unknowns <-> ω̂ ----------------------------------------
@@ -278,6 +279,12 @@ def newton(problem, w0, T, s, iters=40, kmax=120, gmres_tol=1e-3, tol=TOL, verbo
                   f"trust {delta:.2e}{'' if accepted else '  (no step accepted)'}", flush=True)
         if not accepted:
             break
+        # pinned against T_min, or in a hollow that is no orbit, the trust radius halves and the residual
+        # stays where it is: every further step is another Krylov basis for nothing
+        if len(history) > STALL and rel > 0.99 * history[-1 - STALL]:
+            if verbose:
+                print(f"    stalled: the residual fell by under 1% in {STALL} steps", flush=True)
+            break
     return P.unpack(x), T, s, float(rel), history
 
 
@@ -439,6 +446,9 @@ class OrbitDistance:
 
     def __init__(self, flow, orbit, kmax=DIST_KMAX, grid=SHIFT_GRID, symmetries=True, keep=DIST_KEEP):
         orb = load_orbit(orbit) if not isinstance(orbit, dict) else orbit
+        if "re" in orb and (float(orb["re"]) != float(flow.re) or int(orb["n"]) != int(flow.n)):
+            raise SystemExit(f"{Path(str(orb.get('path', 'the orbit'))).name} is an orbit of the flow at Re "
+                             f"{float(orb['re']):g} on {int(orb['n'])}², not of this one (Re {flow.re:g}, {flow.n}²)")
         snaps = jnp.asarray(orb["snaps"], flow.cdtype)
         gs = range(flow.num_symmetries) if symmetries else [0]
         copies = jnp.concatenate([jax.vmap(lambda w, g=g: flow.symmetry(w, g))(snaps) for g in gs])
@@ -543,14 +553,22 @@ def cmd_scan(args):
         print(f"start {start_index}: {len(states)} states over {args.duration:g} tu, {len(seeds)} seeds "
               f"under r {args.max_r:g}, {time.time() - t0:.0f}s", flush=True)
         for sd in seeds:
-            sd["start"] = int(start_index)
+            sd.update(start=int(start_index), re=float(flow.re), dt=float(flow.dt))
         # the run's states are 340 MB a 1000 tu: keep only those the seeds start from
         keep = np.asarray(sorted({sd["index"] for sd in seeds}), int)
         np.savez_compressed(ORBITS_DIR / f"scan_start{start_index}.npz", seed_index=keep, seed_states=states[keep],
                             R=R.astype(np.float32), every=SCAN_EVERY, dt=flow.dt)
         all_seeds += seeds
+    # the list is every start's seeds, not this call's: the starts scanned now replace their own (their
+    # scan files were just rewritten) and the others' stay, as their scan files do, if they are of this flow
+    path = ORBITS_DIR / "seeds.json"
+    if path.exists():
+        with open(path) as f:
+            earlier = json.load(f)
+        all_seeds += [sd for sd in earlier if sd["start"] not in args.starts
+                      and sd.get("re", flow.re) == flow.re and sd.get("dt", flow.dt) == flow.dt]
     all_seeds.sort(key=lambda d: d["r"])
-    with open(ORBITS_DIR / "seeds.json", "w") as f:
+    with open(path, "w") as f:
         json.dump(all_seeds, f, indent=1)
     for sd in all_seeds[:30]:
         print(f"  r {sd['r']:.3f}  T {sd['T']:6.2f}  s {sd['shift']:+.3f}  start {sd['start']} at "
@@ -578,6 +596,8 @@ def same_orbit(a, b, flow64):
 def cmd_converge(args):
     with open(ORBITS_DIR / "seeds.json") as f:
         seeds = json.load(f)
+    # of this flow: a scan stamps its seeds with its Re and dt (those of before it did are taken as they are)
+    seeds = [s for s in seeds if s.get("re", args.re) == args.re and s.get("dt", args.dt) == args.dt]
     seeds = [s for s in seeds if s["T"] <= args.max_T][args.skip : args.skip + args.count]
     flow = Kolmogorov(re=args.re, dt=args.dt, modes=(), dtype=jnp.float64)
     known = []
