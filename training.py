@@ -363,6 +363,10 @@ class WindowTrainer:
         )
         self.step_index = step_index = torch.zeros(1, dtype=torch.long, device=device)
 
+        # the cotangents of the two loss terms, one a row: what lets a single backward pass hand back
+        # each term's gradient apart (see iteration). Made once, out here, so a replayed graph reads it
+        both_terms = torch.eye(2, device=device, dtype=dtype)
+
         def policy(state):
             return linear_policy((w, b), state)
 
@@ -411,22 +415,46 @@ class WindowTrainer:
                 return (grad_w.square().sum(-1) + grad_b.square()).sqrt()
 
             # the policies are independent, so the sum hands each element exactly
-            # the gradient it would have got from its own backward pass. The two
-            # terms go back separately so each one's norm can be recorded; the
-            # pathwise penalty shares the rollout, so that graph has to survive
-            task.sum().backward(retain_graph=penalize_effort and not use_moments)
-            task_norm = norm(w.grad, b.grad)
+            # the gradient it would have got from its own backward pass. Each
+            # term's gradient is wanted apart, so that its norm can be recorded
+            if penalize_effort and not use_moments:
+                # the pathwise penalty shares the rollout with the task, so the two
+                # go back through it together: one pass carrying both cotangents on
+                # a leading axis, rather than a second pass over the same window.
+                # The rollout is launch-bound, so that is a pass saved, and row for
+                # row it is what the two passes returned
+                grad_w, grad_b = torch.autograd.grad(
+                    torch.stack((task.sum(), penalty.sum())),
+                    (w, b),
+                    grad_outputs=both_terms,
+                    is_grads_batched=True,
+                )
+                task_norm = norm(grad_w[0], grad_b[0])
+                penalty_norm = norm(grad_w[1], grad_b[1])
 
-            if penalize_effort:
-                penalty_w, penalty_b = torch.autograd.grad(penalty.sum(), (w, b))
-                penalty_norm = norm(penalty_w, penalty_b)
+                # only ever on a trainer's first iteration, which under a graph is
+                # a warmup one: the capture finds .grad already there
+                if w.grad is None:
+                    w.grad, b.grad = torch.zeros_like(w), torch.zeros_like(b)
 
-                # added in place rather than assigned, so .grad keeps its identity
+                # written in place rather than assigned, so .grad keeps its identity
                 # for the graph
-                w.grad.add_(penalty_w)
-                b.grad.add_(penalty_b)
+                w.grad.copy_(grad_w[0]).add_(grad_w[1])
+                b.grad.copy_(grad_b[0]).add_(grad_b[1])
             else:
-                penalty_norm = torch.zeros_like(task_norm)
+                task.sum().backward()
+                task_norm = norm(w.grad, b.grad)
+
+                if penalize_effort:
+                    # the moment penalty reaches w and b through the policy alone,
+                    # so its backward pass is a handful of launches, not a rollout
+                    penalty_w, penalty_b = torch.autograd.grad(penalty.sum(), (w, b))
+                    penalty_norm = norm(penalty_w, penalty_b)
+
+                    w.grad.add_(penalty_w)
+                    b.grad.add_(penalty_b)
+                else:
+                    penalty_norm = torch.zeros_like(task_norm)
 
             # recorded in place, like history, so the graphed path never syncs
             grad_norm.index_copy_(
