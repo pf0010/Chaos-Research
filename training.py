@@ -836,18 +836,32 @@ def train_receding_horizon(
 
         # apply the law for its stride. float64 on the cpu like every other
         # rollout that is scored, whatever precision the training ran in
+        lengths = applied[live]
         piece, controls = rollout_numpy_batched(
-            current, w, b, steps=int(applied[live].max()), integrator=integrator
+            current, w, b, steps=int(lengths.max()), integrator=integrator
         )
 
-        for i in np.flatnonzero(live):
-            start, length = offset, applied[i]
+        if (lengths == lengths[0]).all():
+            # nearly always, and always at a stride of one step: every live lane
+            # applies its law for the same number of steps, so the piece goes in
+            # as one slice. Lane by lane it is three small writes a lane a window,
+            # which at 4096 lanes is 5 ms a window and two minutes of a run of 100
+            # Lyapunov times
+            length = int(lengths[0])
 
-            traj[start + 1 : start + length + 1, i] = piece[1 : length + 1, i]
+            traj[offset + 1 : offset + length + 1, live] = piece[1 : length + 1, live]
             # the control at a window's first state is that window's law's:
             # it is the one acting from there
-            u[start : start + length, i] = controls[:length, i]
-            current[i] = piece[length, i]
+            u[offset : offset + length, live] = controls[:length, live]
+            current[live] = piece[length, live]
+        else:
+            # lanes whose runs end part-way through this stride at different steps
+            for i in np.flatnonzero(live):
+                length = applied[i]
+
+                traj[offset + 1 : offset + length + 1, i] = piece[1 : length + 1, i]
+                u[offset : offset + length, i] = controls[:length, i]
+                current[i] = piece[length, i]
 
         if verbose and (k % report_every == 0 or k == n - 1):
             _log_window(k, n, starts[k], history, w, b, live)
