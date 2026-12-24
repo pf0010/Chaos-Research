@@ -84,6 +84,7 @@ import csv
 import glob
 import itertools
 import json
+import multiprocessing
 import os
 import subprocess
 import sys
@@ -707,8 +708,9 @@ if __name__ == "__main__":
             )
         sys.exit(0)
 
-    # matplotlib must not reach for a GUI backend, and the drawing workers are
-    # forked from here, so this has to be set before figures is ever imported
+    # matplotlib must not reach for a GUI backend, here or in the drawing
+    # workers, which start with this environment: so this has to be set before
+    # either imports figures
     os.environ.setdefault("MPLBACKEND", "Agg")
 
     sweep_dir = claim_sweep_dir()
@@ -799,8 +801,15 @@ if __name__ == "__main__":
     trained = time.monotonic() - started
     print(f"\ntrained {len(grid)} points in {trained:.1f}s")
 
-    # drawing is the serial part now, so it gets the cores the training used to
-    with ProcessPoolExecutor(max_workers=args.jobs) as pool:
+    # drawing is the serial part now, so it gets the cores the training used to.
+    # The workers are spawned, not forked, whatever this Python's default is:
+    # by now this process has run autograd and may hold CUDA, and a fork
+    # inherits both half-alive -- torch refuses backward in a forked child of
+    # a process whose autograd has started its device threads, which is what
+    # the gradient-along-trajectory figure asks of a worker
+    spawn = multiprocessing.get_context("spawn")
+
+    with ProcessPoolExecutor(max_workers=args.jobs, mp_context=spawn) as pool:
         futures = [pool.submit(draw_point, job) for job in jobs]
 
         # a line per figure buries the training log, so report in 10% steps;
