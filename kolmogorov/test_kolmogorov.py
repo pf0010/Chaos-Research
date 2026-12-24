@@ -137,6 +137,42 @@ def test_nonlinear_term_conserves_energy_and_enstrophy():
     assert abs(float(raw.inner(full, adv) / scale)) > 1e-6
 
 
+def test_the_four_transform_advection_is_the_stock_one_dealiased():
+    """With the 2/3 rule on, the advection term is HydroGym's own to roundoff, for a transform a stage less.
+
+    The fixed numerics take −u·∇ω as −[(∂xx − ∂yy)(uv) + ∂xy(v² − u²)]. On a
+    state the rule keeps band-limited that is the stock lines' term with the
+    mask on it, so a step is the step those lines give.
+    """
+    flow = Kolmogorov(dtype=F64)
+    eq = flow.equation
+    state = _turbulent(flow, burn=200)
+
+    u, v = flow.velocity(state)
+    stock = eq.stock_advection(state, u, v) * eq.mask
+    ours = eq.nonlinear_terms(state) - eq.forcing_hat
+    assert _rel(ours, stock) < 1e-12, _rel(ours, stock)
+
+    # and a step by the stock lines, de-aliased, is the step: 20 of them, with control
+    class StockLines(type(eq)):
+        def nonlinear_terms(self, omega_hat, control_field=None):
+            return self.stock_advection(omega_hat, *flow.velocity(omega_hat)) * self.mask + self.source_hat(control_field)
+
+    other = Kolmogorov(dtype=F64)
+    other.equation.__class__ = StockLines
+    action = jnp.array([0.3, -0.2, 0.1, 0.4])
+    a = b = state
+    step_a, step_b = jax.jit(lambda s: flow.step(s, action)), jax.jit(lambda s: other.step(s, action))
+    for _ in range(20):
+        a, b = step_a(a), step_b(b)
+    assert _rel(a, b) < 1e-12, _rel(a, b)
+
+    # shipped, the rule is off and the term is the stock lines themselves
+    shipped = Kolmogorov(shipped=True, dtype=F64).equation
+    us, vs = jnp.fft.irfftn(1j * state), jnp.fft.irfftn(2j * state)  # any two fields: the lines are what is compared
+    assert not shipped.fix_dealias and shipped.stock_advection(state, us, vs).shape == state.shape
+
+
 def test_energy_budget():
     """dE/dt = I − D on a turbulent, controlled state, to the step's truncation error."""
     flow = Kolmogorov(dt=1e-3, dtype=F64)

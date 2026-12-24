@@ -14,7 +14,10 @@ switch so that any one can be put back to see what it was doing:
                  into every k_y (kolmogorov.py:55 in the clone)
     fix_dealias  `dealiasing` discards the result of `.at[].set()`, so nothing
                  is de-aliased (utils/utils.py:72); the fix is the standard 2/3
-                 rule, |k_x|, |k_y| <= N/3, on the advection term
+                 rule, |k_x|, |k_y| <= N/3, on the advection term. With the
+                 grid fixed as well, the term is taken in a form that costs
+                 four transforms a stage where HydroGym's lines cost five
+                 (_Equation)
     fix_control  `control_term` omits the 2πi `forcing_term` applies
                  (kolmogorov.py:272 vs :289), so control acts at 1/2π of the
                  strength and a quarter wavelength out of phase
@@ -153,8 +156,25 @@ class _Equation(hg_kolmogorov.PseudoSpectralNavierStokes2D):
 
     `nonlinear_terms` takes the action vector itself as its `control_field`:
     the control is linear in the action, so the per-mode source fields are
-    built once here instead of transforming Σ a_j sin(k_j y) every stage. The
-    arithmetic is otherwise stock -- the same lines in the same order.
+    built once here instead of transforming Σ a_j sin(k_j y) every stage.
+
+    The advection term is where a step's time goes: HydroGym's lines transform
+    u, v, ∂ω/∂x and ∂ω/∂y back, multiply out −u·∇ω and transform it forward,
+    five transforms a stage and twenty-five a step. For a divergence-free u,
+
+        −u·∇ω = −[(∂xx − ∂yy)(uv) + ∂xy(v² − u²)]
+
+    (the curl of ∇·(u⊗u)), which needs u and v back and the two products
+    forward: four. Both forms are quadratic in the flow, so on a flow the 2/3
+    rule keeps at |k| <= N/3 both are exact once masked, and they are the same
+    term to roundoff (test_kolmogorov.py holds them to 1e-12). The flow stays
+    there when the rule is on and the grid is fixed too, so that nothing the
+    solver adds lies outside the mask; that is when the four-transform form is
+    used (`band_limited`). With the rule off, or with the shipped grid, whose
+    forcing leaks into every k_y, the two forms alias differently, so those
+    numerics keep HydroGym's lines in HydroGym's order (`stock_advection`):
+    shipped still reproduces it to roundoff, and each switch put back alone
+    gives what it gave.
     """
 
     def __init__(self, flow, modes, fix_dealias, fix_control, dtype):
@@ -166,10 +186,16 @@ class _Equation(hg_kolmogorov.PseudoSpectralNavierStokes2D):
         self.real_grid = (self.x, self.y)
         self.fix_dealias = fix_dealias
         self.fix_control = fix_control
+        # whether the flow is kept inside the 2/3 mask, which is what lets the advection take its cheaper form
+        self.band_limited = bool(fix_dealias and getattr(flow, "fix_grid", False))
         self.modes = tuple(modes)
 
         n, m = flow.grid_size
         self.mask = dealias_mask(n, m).astype(rdt)
+        # (∂xx − ∂yy) and ∂xy in Fourier space, each with the 2/3 rule folded in: what the two
+        # products of the four-transform advection are multiplied by. (2πi k_x)(2πi k_y) = −4π² k_x k_y
+        self.shear = (-4 * jnp.pi**2 * (self.kx**2 - self.ky**2) * self.mask).astype(rdt)
+        self.cross = (-4 * jnp.pi**2 * self.kx * self.ky * self.mask).astype(rdt)
         self.forcing_hat = self.forcing_term().astype(cdt)
 
         # the vorticity source of a unit sin(k y) in f_x, per actuated mode:
@@ -221,21 +247,29 @@ class _Equation(hg_kolmogorov.PseudoSpectralNavierStokes2D):
 
         u, v = jnp.fft.irfftn(uhat), jnp.fft.irfftn(vhat)
 
-        grad_x_hat = 2j * jnp.pi * self.kx * omega_hat
-        grad_y_hat = 2j * jnp.pi * self.ky * omega_hat
-        grad_x, grad_y = jnp.fft.irfftn(grad_x_hat), jnp.fft.irfftn(grad_y_hat)
+        if self.band_limited:
+            # two transforms forward where the stock lines take two back and one forward
+            advection_hat = -(self.shear * jnp.fft.rfftn(u * v) + self.cross * jnp.fft.rfftn(v * v - u * u))
+        else:
+            advection_hat = self.stock_advection(omega_hat, u, v)
 
-        advection = -(grad_x * u + grad_y * v)
-        advection_hat = jnp.fft.rfftn(advection)
-
-        if self.fix_dealias:
-            advection_hat = advection_hat * self.mask
+            if self.fix_dealias:
+                advection_hat = advection_hat * self.mask
 
         terms = advection_hat + self.forcing_hat
         if control_field is not None and self.modes:
             terms = terms + self.control_hat(control_field)
 
         return terms
+
+    def stock_advection(self, omega_hat, u, v):
+        """−u·∇ω transformed, as HydroGym has it: its lines, in its order, and not de-aliased."""
+        grad_x_hat = 2j * jnp.pi * self.kx * omega_hat
+        grad_y_hat = 2j * jnp.pi * self.ky * omega_hat
+        grad_x, grad_y = jnp.fft.irfftn(grad_x_hat), jnp.fft.irfftn(grad_y_hat)
+
+        advection = -(grad_x * u + grad_y * v)
+        return jnp.fft.rfftn(advection)
 
 
 def dealias_mask(n, m):
