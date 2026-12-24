@@ -405,9 +405,11 @@ def train_group(shape, lanes, args, lane_dir=None, name_keys=None, films=None, c
     """
     values = dict(zip(KSHAPING, shape))
     dtype = jnp.float64 if args.fp64 else jnp.float32
-    flow = make_flow(values["measure"], re=values["re"], dt=values["dt"], modes=values["modes"], dtype=dtype)
+    orbit = values.get("orbit") or None
+    flow = make_flow(values["measure"], re=values["re"], dt=values["dt"], modes=values["modes"], dtype=dtype,
+                     orbit=orbit)
     # the throttle baseline: mode 4 alone, whatever the run actuates
-    flow4 = make_flow(values["measure"], re=values["re"], dt=values["dt"], modes=(4,), dtype=dtype)
+    flow4 = make_flow(values["measure"], re=values["re"], dt=values["dt"], modes=(4,), dtype=dtype, orbit=orbit)
     starts = load_starts(values["re"], start_set=values["start_set"])
     ctrl = Controller(flow, window=values["lookahead"], stride=values["stride"], iters=values["iters"],
                       chunk=None if args.chunk == 0 else args.chunk, obs=values["obs"],

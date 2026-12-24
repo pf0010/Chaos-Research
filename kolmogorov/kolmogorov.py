@@ -88,7 +88,7 @@ FORCING_K = 4
 MODES = (4, 5, 6, 7)  # HydroGym's actuated wavenumbers, k1..k4
 ACTION_BOUND = 0.5  # HydroGym's ±0.5; reported against, never clipped to
 OBS_SIZE = 8  # 8×8 probes, HydroGym's
-MEASURES = ("D", "peak", "point", "mix")  # what a controller's objective can be about
+MEASURES = ("D", "peak", "point", "mix", "orbit")  # what a controller's objective can be about
 # Sharpness of the smooth maximum of |ω|, per unit of vorticity. At 2 it is 0.6
 # under max|ω| on the saved starts (1.1 at worst) with the weight on ~25 grid
 # points, a vortex core's worth; at 1 it is 2.1 under, at 8 the weight is on 4.
@@ -258,7 +258,12 @@ class Kolmogorov:
         fix_control=True,
         shipped=False,
         dtype=jnp.float32,
+        orbit=None,
     ):
+        # the periodic orbit the "orbit" measure is the distance from: a number or path
+        # (orbits_kolmogorov.orbit_path), read when that measure is first asked for
+        self.orbit = orbit
+        self._orbit_distance = None
         if shipped:
             fix_grid = fix_dealias = fix_control = False
 
@@ -321,6 +326,80 @@ class Kolmogorov:
 
         final, _ = jax.lax.scan(body, omega_hat, None, length=steps)
         return final
+
+    def step_dt(self, omega_hat, dt, action=None):
+        """One RK4_CN step of length `dt`, which may be traced: `step` with the step size as an argument.
+
+        HydroGym's RK4_CN closes over the integrator's dt as a Python float, so
+        a period cannot be differentiated through it. These are its five
+        stages line for line (hg_base.RungeKuttaCrankNicolson.RK4_CN) with dt
+        passed in; at dt = self.dt it is `step` to roundoff.
+        """
+        eq = self.equation
+        control = jnp.asarray(action, self.dtype) if action is not None and self.modes else None
+        u, h = omega_hat, 0
+        for k in range(5):
+            h = eq.nonlinear_terms(u, control) + hg_base._beta_RK4[k] * h
+            mu = 0.5 * dt * (hg_base._alpha_RK4[k + 1] - hg_base._alpha_RK4[k])
+            yn = u + hg_base._gammas_RK4[k] * dt * h + mu * eq.linear_terms(u)
+            u = eq.implicit_timestep(yn, mu)
+        return u
+
+    def rollout_dt(self, omega_hat, steps, dt):
+        """`steps` uncontrolled steps of length `dt` (traced): the flow map for a time steps·dt."""
+
+        def body(state, _):
+            return self.step_dt(state, dt), None
+
+        final, _ = jax.lax.scan(body, omega_hat, None, length=steps)
+        return final
+
+    def rhs(self, omega_hat):
+        """dω̂/dt of the uncontrolled flow: advection, forcing and viscosity."""
+        return self.equation.nonlinear_terms(omega_hat, None) + self.equation.linear_terms(omega_hat)
+
+    # -- symmetries ------------------------------------------------------------
+    #
+    # The uncontrolled flow commutes with x-shifts τ_s: ω(x, y) → ω(x − s, y),
+    # with the shift-reflect S: ω(x, y) → −ω(−x, y + π/k) (k = FORCING_K) and
+    # with the rotation R: ω(x, y) → ω(−x, −y). S has order 2k = 8 and S, R
+    # make a dihedral group of 4k = 16 elements. The control Σ a_j sin(k_j y)
+    # is x-independent and odd in y, so it commutes with every τ_s and with R;
+    # S maps sin(k_j y) to −sin(k_j y + k_j π/4), which is sin(k_j y) itself
+    # only for k_j ≡ 4 (mod 8): of the actuated modes, mode 4 alone.
+
+    def shift_x(self, omega_hat, s):
+        """τ_s: ω(x, y) → ω(x − s, y)."""
+        return omega_hat * jnp.exp(-1j * self.nx * s).astype(self.cdtype)
+
+    def _flip_x(self, omega_hat):
+        """ω(x, y) → ω(−x, y): ω̂(n_x, n_y) → ω̂(−n_x, n_y), on the full x axis of the rfft layout."""
+        return jnp.roll(jnp.flip(omega_hat, axis=0), 1, axis=0)
+
+    def shift_y(self, omega_hat, c):
+        """ω(x, y) → ω(x, y + c)."""
+        return omega_hat * jnp.exp(1j * self.ny * c).astype(self.cdtype)
+
+    def shift_reflect(self, omega_hat, m=1):
+        """S^m, S: ω(x, y) → −ω(−x, y + π/k)."""
+        m = int(m) % (2 * FORCING_K)
+        for _ in range(m):
+            omega_hat = -self.shift_y(self._flip_x(omega_hat), np.pi / FORCING_K)
+        return omega_hat
+
+    def rotate(self, omega_hat):
+        """R: ω(x, y) → ω(−x, −y), which is ω̂ → conj(ω̂) for a real field."""
+        return jnp.conj(omega_hat)
+
+    def symmetry(self, omega_hat, g):
+        """The g-th of the 16 discrete symmetries: R^(g // 8) S^(g % 8)."""
+        g = int(g)
+        out = self.shift_reflect(omega_hat, g % (2 * FORCING_K))
+        return self.rotate(out) if g // (2 * FORCING_K) else out
+
+    @property
+    def num_symmetries(self):
+        return 4 * FORCING_K
 
     # -- diagnostics -----------------------------------------------------------
 
@@ -410,7 +489,19 @@ class Kolmogorov:
             return lambda omega_hat: self.point_vorticity(omega_hat, basis)
         if kind == "mix":
             raise SystemExit("the mix measure is of a dye, which this flow does not carry: build it with make_flow")
+        if kind == "orbit":
+            return self.orbit_distance()
         raise SystemExit(f"unknown measure {kind!r}; known: {', '.join(MEASURES)}")
+
+    def orbit_distance(self):
+        """The distance from `orbit` as a set (orbits_kolmogorov.OrbitDistance), built once."""
+        if self.orbit is None or self.orbit == "":
+            raise SystemExit("the orbit measure needs an orbit: -orb N (plots/kolmogorov/orbits/orbit_N.npz)")
+        if self._orbit_distance is None:
+            from orbits_kolmogorov import OrbitDistance
+
+            self._orbit_distance = OrbitDistance(self, self.orbit)
+        return self._orbit_distance
 
     def probes(self, omega_hat):
         """(u, v) at the 8×8 probe points HydroGym's observation samples."""

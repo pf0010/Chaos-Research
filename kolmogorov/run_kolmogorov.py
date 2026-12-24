@@ -13,6 +13,7 @@
     .venv/bin/python kolmogorov/run_kolmogorov.py -obj hold -q peak -dth 15  # hold the peak |ω| at 15
     .venv/bin/python kolmogorov/run_kolmogorov.py -obj event -q point -te 2  # |ω| at one point, at 2 T_L
     .venv/bin/python kolmogorov/run_kolmogorov.py -obj min -q mix -anim  # mix a drop of dye into the flow
+    .venv/bin/python kolmogorov/run_kolmogorov.py -obj min -q orbit -orb 0  # onto periodic orbit 0
 
 Flags are run_control.py's where they mean the same thing: a lookahead window of
 -la Lyapunov times slides along a run of -T, -st steps at a time; each position trains its
@@ -174,7 +175,10 @@ def main(argv=None):
     parser.add_argument("-pt", "--point", type=float, nargs=2, default=list(d["point"]), metavar=("X", "Y"),
                         help="where -q point reads ω and where -q mix puts its drop of dye, as fractions of "
                              "the domain (default: 0.5 0.5)")
+    parser.add_argument("-orb", "--orbit", default=d["orbit"],
+                        help="with -q orbit: the periodic orbit (number, orbits_kolmogorov.py) to hold the flow on")
     parser.add_argument("-re", "--re", type=float, default=d["re"])
+    parser.add_argument("-dt", "--dt", type=float, default=d["dt"], help="time step in time units (default: %(default)s)")
     parser.add_argument("-modes", "--modes", type=int, nargs="+", default=list(d["modes"]))
     parser.add_argument("-obs", "--obs", default=d["obs"], choices=("speed", "uv", "modes"))
     parser.add_argument("-set", "--start_set", default=d["start_set"], choices=("attractor", "preburst"),
@@ -208,7 +212,7 @@ def main(argv=None):
         raise SystemExit(f"-fe {args.frame_every} must divide the stride (-st {args.stride}): "
                          "the frames inside a window are played back a whole number to the stride")
     dtype = jnp.float64 if args.fp64 else jnp.float32
-    flow = make_flow(args.measure, re=args.re, dt=args.dt, modes=values["modes"], dtype=dtype)
+    flow = make_flow(args.measure, re=args.re, dt=args.dt, modes=values["modes"], dtype=dtype, orbit=args.orbit)
     ctrl = Controller(flow, window=args.lookahead, stride=args.stride, iters=args.iters,
                       chunk=None if args.chunk == 0 else args.chunk, obs=args.obs,
                       measure=args.measure, objective=args.objective, point=values["point"],
@@ -224,7 +228,7 @@ def main(argv=None):
         if args.measure == "mix":  # of a dye put in at the start: there is no standing distribution of it
             print(task)
         else:
-            mean, std, q95 = measure_statistics(args.measure, values["point"], args.re)
+            mean, std, q95 = measure_statistics(args.measure, values["point"], args.re, orbit=args.orbit or None)
             print(f"{task}; uncontrolled {args.measure} is {mean:.3g} ± {std:.2g}, 95th percentile {q95:.3g}")
 
     init = None
@@ -276,7 +280,7 @@ def main(argv=None):
     if not args.zero and m["mean_a2"] > 0:
         amp = throttle_amplitude(m["mean_a2"], throttle_sign(args.objective, args.threshold,
                                                              m["uncontrolled_mean_q"], args.measure))
-        f4 = make_flow(args.measure, re=args.re, dt=args.dt, modes=(4,), dtype=dtype)
+        f4 = make_flow(args.measure, re=args.re, dt=args.dt, modes=(4,), dtype=dtype, orbit=args.orbit)
         Dt, qt = (x[:, 0] for x in constant_throttle(f4, start[None], [amp], steps, args.measure, values["point"]))
         throttle = (Dt, amp, qt)
         m["throttle_amplitude"] = amp

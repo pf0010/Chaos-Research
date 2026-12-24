@@ -85,6 +85,10 @@ MIX_THRESHOLD = -1.0
 MIX_SOFTNESS = 0.1
 DEFAULT_EVENT = 2.0  # Lyapunov times into the run
 DEFAULT_GRAD_CLIP = 0.0  # no clip on the window gradient's norm
+# "orbit" is the relative distance from a periodic orbit (orbits_kolmogorov.OrbitDistance): q* is
+# within a tenth of the orbit's rms vorticity, and the scale half that
+ORBIT_THRESHOLD = 0.1
+ORBIT_SOFTNESS = 0.05
 DEFAULT_OBS_SAT = 0.0  # the law reads the observation as it is
 
 
@@ -123,15 +127,19 @@ def obs_scaling(flow, kind, stats=None):
 
 
 @functools.lru_cache(maxsize=None)
-def measure_statistics(measure, point=POINT, re=RE, n=N):
+def measure_statistics(measure, point=POINT, re=RE, n=N, orbit=None):
     """(mean, std, 95th percentile) of a measure over the saved attractor starts.
 
     The starts are independent states of the uncontrolled flow, so this is its
     distribution of q, to the accuracy of a few hundred samples.
     """
-    flow = Kolmogorov(re=re, n=n, modes=(), dtype=jnp.float64)
+    flow = Kolmogorov(re=re, n=n, modes=(), dtype=jnp.float64, orbit=orbit)
     states = jnp.asarray(load_starts(re, n)["omega_hat"], flow.cdtype)
-    q = np.asarray(jax.vmap(flow.measure_fn(measure, tuple(point)))(states))
+    q_of = flow.measure_fn(measure, tuple(point))
+    if measure == "orbit":  # thousands of templates a state: all the starts at once is gigabytes
+        q = np.asarray(jax.jit(lambda X: jax.lax.map(q_of, X, batch_size=16))(states))
+    else:
+        q = np.asarray(jax.vmap(q_of)(states))
     return float(q.mean()), float(q.std()), float(np.quantile(q, 0.95))
 
 
@@ -146,6 +154,8 @@ def measure_defaults(measure, point=POINT, re=RE, n=N):
         return DEFAULT_THRESHOLD, DEFAULT_SOFTNESS
     if measure == "mix":  # of a dye the saved starts do not carry: there is no uncontrolled distribution to read
         return MIX_THRESHOLD, MIX_SOFTNESS
+    if measure == "orbit":  # the attractor's distribution says how rarely it is near the orbit, not what near is
+        return ORBIT_THRESHOLD, ORBIT_SOFTNESS
     _, std, q95 = measure_statistics(measure, tuple(point), re, n)
     return float(f"{q95:.3g}"), float(f"{std:.3g}")
 
@@ -866,6 +876,8 @@ KPARAMS = (
     Param("obs_sat", "os", "-os", "observation saturation (0: none)", DEFAULT_OBS_SAT, float, _decimal(1)),
     Param("point", "pt", "-pt", "point (x, y; fractions of the domain)", POINT, _parse_point,
           lambda v: "x".join(decimal_tag(c) for c in v), show=lambda v: ",".join(f"{c:g}" for c in v)),
+    # the periodic orbit the "orbit" measure is the distance from (orbits_kolmogorov.py), by number
+    Param("orbit", "orb", "-orb", "periodic orbit (number)", "", str, str),
 )
 
 KBY_NAME = {p.name: p for p in KPARAMS}
@@ -933,6 +945,8 @@ def krelevant(values, names=None):
         drop.add("event")
     if values.get("measure", "D") not in ("point", "mix"):
         drop.add("point")
+    if values.get("measure", "D") != "orbit":
+        drop.add("orbit")
     return [n for n in names if n not in drop]
 
 
@@ -945,6 +959,8 @@ def measure_label(values):
         return "peak |ω| (smooth max)"
     if measure == "mix":
         return "log₁₀ mix-norm of the dye"
+    if measure == "orbit":
+        return f"distance from orbit {values.get('orbit', '')}"
     x, y = values.get("point", POINT)
     return f"|ω| at ({x:g}, {y:g})·2π"
 

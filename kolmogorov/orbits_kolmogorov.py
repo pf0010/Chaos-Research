@@ -1,0 +1,1170 @@
+"""Unstable periodic orbits of Kolmogorov flow: find them, keep them, and measure how far the flow is from one.
+
+    .venv/bin/python kolmogorov/orbits_kolmogorov.py scan               # recurrences of a long run -> seeds
+    .venv/bin/python kolmogorov/orbits_kolmogorov.py converge -n 20     # Newton from the best 20 seeds
+    .venv/bin/python kolmogorov/orbits_kolmogorov.py list               # the orbits found so far
+    .venv/bin/python kolmogorov/orbits_kolmogorov.py figure             # D(t) on each, over the attractor's D
+
+The flow commutes with x-shifts, so an orbit is in general *relative*: after its
+period T it is back where it began moved by s along x, τ_s Φ_T(ω₀) = ω₀. Fixing s
+to 0 finds only the orbits that do not drift; leaving it free finds both.
+
+scan: one long uncontrolled float64 run, ω̂ kept every 0.1 time units. For each
+pair of times t and t + T, T up to 20, the distance min_s ‖τ_s ω(t+T) − ω(t)‖ /
+‖ω(t)‖ over the low modes |n_x|, n_y <= 8 (99.7% of the enstrophy); the best x
+shift is read off the cross-correlation along n_x. The seeds are near-returns:
+local minima of that distance in (t, T), past the first maximum in T (a state
+is always close to itself a moment later), under 0.3, one per cluster.
+
+converge: Newton-Krylov with a hookstep (Viswanath 2007, the method of
+Chandler & Kerswell 2013 for this very flow). The unknowns are the dealiased
+modes of ω̂₀ (the n_y = 0 column once, not with its conjugates; the mean mode
+held at 0), T and s; the flow map is N steps of dt = T/N with N fixed, so T
+changes dt and is differentiable (Kolmogorov.step_dt). The residual
+τ_s Φ_T(ω₀) − ω₀ gets two more rows, ⟨F(ω₀), δω⟩ = 0 and ⟨∂_x ω₀, δω⟩ = 0, which
+pin the phase in time and in x that a correction may not move. Each Newton
+step is a GMRES (Arnoldi) solve on Jacobian-vector products by jax.jvp; the
+step is the hookstep: the least-squares solution within a trust radius, on
+the Krylov subspace. Converged is ‖residual‖/‖ω₀‖ < 1e-10. The Floquet multipliers are
+then the leading eigenvalues of the monodromy τ_s DΦ_T, by ARPACK on the same
+jvp; two are 1 (time and x translation), the rest that are over 1 in modulus
+are the orbit's unstable directions.
+
+Each orbit is saved to plots/kolmogorov/orbits/orbit_NNN.npz: ω̂₀ (complex128),
+T, s, N, the residual, the multipliers, D along one period, and ω̂ every
+SNAP_EVERY steps along it (the templates the distance is measured against).
+orbits.csv lists them.
+
+The distance (OrbitDistance, Kolmogorov.measure_fn("orbit")) is from the
+orbit as a set, wherever along it and whichever of its 16 symmetric copies and
+x shifts is nearest:
+
+    q(ω) = min over snapshots j, symmetries g, shifts s of ‖ω − τ_s g ω_j‖ / ω_rms
+
+over the modes |n_x|, n_y <= 10 (99.94% of the enstrophy), with ω_rms the
+orbit's own rms ‖ω‖. The shift is found on a grid of 32 and refined, for every
+template before any is chosen, by three Newton steps on the cross-correlation, and held fixed for the gradient (at
+the best shift the distance's derivative in s is zero, so nothing is lost).
+Snapshots are 0.05 time units apart, which leaves a floor of a few 1e-3
+between them: `floor` in the saved file is its largest value along the orbit.
+"""
+
+import argparse
+import csv
+import json
+import sys
+import time
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from kolmogorov import DT, LYAPUNOV_TIME, N, RE, STARTS_DIR, Kolmogorov, load_starts
+
+ORBITS_DIR = STARTS_DIR / "orbits"
+SCAN_EVERY = 10  # steps between kept states in the scan: 0.1 tu
+SCAN_KMAX = 8
+SCAN_MAX_T = 20.0
+SCAN_MIN_T = 1.0
+SEED_MAX_R = 0.3
+SNAP_EVERY = 5  # steps between saved templates along an orbit: 0.05 tu
+DIST_KMAX = 10
+SHIFT_GRID = 32
+NEWTON_SHIFT = 3  # Newton steps on each template's shift after the grid search
+TOL = 1e-10
+
+
+# -- packing: the Newton unknowns <-> ω̂ ----------------------------------------
+
+
+class Packing:
+    """The dealiased modes of ω̂ as one real vector, each independent mode once.
+
+    The n_y = 0 column holds conjugate pairs: only n_x > 0 is kept, and the
+    other half is filled in as conjugates. The mean mode is left out (it is
+    0 and the flow never changes it).
+    """
+
+    def __init__(self, flow):
+        n = flow.n
+        nx = np.round(np.fft.fftfreq(n) * n).astype(int)
+        ny = np.round(np.fft.rfftfreq(n) * n).astype(int)
+        NX, NY = np.meshgrid(nx, ny, indexing="ij")
+        alias = (np.abs(NX) <= n // 3) & (NY <= n // 3)
+        keep = alias & ((NY > 0) | (NX > 0))
+        self.shape = NX.shape
+        self.idx = np.flatnonzero(keep)
+        # where the conjugate of each kept n_y = 0 mode lives
+        col0 = keep & (NY == 0)
+        src = np.flatnonzero(col0)
+        rows = src // self.shape[1]
+        self.conj_src = src
+        self.conj_dst = ((-nx[rows]) % n) * self.shape[1]
+        self.size = 2 * len(self.idx)
+        self.cdtype = flow.cdtype
+
+    def pack(self, omega_hat):
+        z = omega_hat.reshape(-1)[self.idx]
+        return jnp.concatenate([z.real, z.imag])
+
+    def unpack(self, x):
+        m = len(self.idx)
+        z = (x[:m] + 1j * x[m:]).astype(self.cdtype)
+        flat = jnp.zeros(self.shape[0] * self.shape[1], self.cdtype).at[self.idx].set(z)
+        flat = flat.at[self.conj_dst].set(jnp.conj(flat[self.conj_src]))
+        return flat.reshape(self.shape)
+
+
+# -- the relative-periodic-orbit problem ---------------------------------------
+
+
+class OrbitProblem:
+    """τ_s Φ_T(ω₀) − ω₀ = 0 for (ω₀, T, s), Φ_T being `steps` steps of dt = T/steps."""
+
+    def __init__(self, flow, steps):
+        self.flow, self.steps = flow, int(steps)
+        self.P = Packing(flow)
+        self.n = self.P.size
+
+        def flow_map(x, T, s):
+            w = self.P.unpack(x)
+            return self.P.pack(flow.shift_x(flow.rollout_dt(w, self.steps, T / self.steps), s))
+
+        def residual(x, T, s):
+            return flow_map(x, T, s) - x
+
+        self.residual = jax.jit(residual)
+
+        @jax.jit
+        def jvp(x, T, s, dx, dT, ds):
+            return jax.jvp(residual, (x, T, s), (dx, dT, ds))[1]
+
+        @jax.jit
+        def monodromy(x, T, s, dx):
+            return jax.jvp(lambda y: flow_map(y, T, s), (x,), (dx,))[1]
+
+        @jax.jit
+        def directions(x):
+            w = self.P.unpack(x)
+            return self.P.pack(flow.rhs(w)), self.P.pack(-1j * flow.nx * w)
+
+        self._jvp, self.monodromy, self.directions = jvp, monodromy, directions
+
+    def aug_matvec(self, x, T, s, F, t, cT=1.0, cs=1.0):
+        """The bordered Jacobian: [J, ∂_T R, ∂_s R; F^T, 0, 0; t^T, 0, 0], on T·cT and s·cs.
+
+        The scales make a unit of T and of s worth as much in the step's norm as a
+        unit of ω̂, so one trust radius bounds all three sensibly.
+        """
+
+        def mv(v):
+            dx, dT, ds = v[: self.n], v[self.n] / cT, v[self.n + 1] / cs
+            top = np.asarray(self._jvp(x, T, s, jnp.asarray(dx), jnp.asarray(dT), jnp.asarray(ds)))
+            return np.concatenate([top, [F @ dx, t @ dx]])
+
+        return mv
+
+    def norm(self, x, T, s):
+        return float(jnp.linalg.norm(self.residual(x, T, s)) / jnp.linalg.norm(x))
+
+
+def arnoldi(mv, b, kmax, tol):
+    """GMRES's Arnoldi process: V (n, k+1), H (k+1, k) with A V_k = V_{k+1} H, stopped at relative residual tol."""
+    beta = np.linalg.norm(b)
+    V = np.zeros((len(b), kmax + 1))
+    H = np.zeros((kmax + 1, kmax))
+    V[:, 0] = b / beta
+    k = 0
+    for k in range(1, kmax + 1):
+        w = mv(V[:, k - 1])
+        for _ in range(2):  # twice: classical Gram-Schmidt re-orthogonalised
+            h = V[:, :k].T @ w
+            w -= V[:, :k] @ h
+            H[:k, k - 1] += h
+        H[k, k - 1] = np.linalg.norm(w)
+        if H[k, k - 1] > 0:
+            V[:, k] = w / H[k, k - 1]
+        e1 = np.zeros(k + 1)
+        e1[0] = beta
+        y = np.linalg.lstsq(H[: k + 1, :k], e1, rcond=None)[0]
+        res = np.linalg.norm(e1 - H[: k + 1, :k] @ y) / beta
+        if res < tol or H[k, k - 1] == 0:
+            break
+    return V[:, : k + 1], H[: k + 1, :k], beta
+
+
+def hookstep(H, beta, delta):
+    """argmin ‖β e1 − H y‖ subject to ‖y‖ <= delta, and the model's residual there."""
+    U, sig, Wt = np.linalg.svd(H, full_matrices=False)
+    p = beta * U[0, :]
+
+    def y_of(mu):
+        return Wt.T @ (p * sig / (sig**2 + mu))
+
+    y = y_of(0.0)
+    if np.linalg.norm(y) > delta:
+        lo, hi = 0.0, max(sig.max() ** 2, 1.0)
+        while np.linalg.norm(y_of(hi)) > delta:
+            hi *= 10
+        for _ in range(100):
+            mid = 0.5 * (lo + hi)
+            if np.linalg.norm(y_of(mid)) > delta:
+                lo = mid
+            else:
+                hi = mid
+        y = y_of(hi)
+    e1 = np.zeros(H.shape[0])
+    e1[0] = beta
+    return y, float(np.linalg.norm(e1 - H @ y))
+
+
+def newton(problem, w0, T, s, iters=40, kmax=120, gmres_tol=1e-3, tol=TOL, verbose=True):
+    """Newton-Krylov-hookstep from (ω̂₀, T, s); returns (ω̂₀, T, s, relative residual, history)."""
+    P = problem.P
+    x = P.pack(jnp.asarray(w0, P.cdtype))
+    T, s = float(T), float(s)
+    T_min = 0.5 * T  # the flow map at T -> 0 is the identity: a trivial "orbit" Newton must not slide into
+    r = np.asarray(problem.residual(x, T, s))
+    xnorm = float(jnp.linalg.norm(x))
+    rel = np.linalg.norm(r) / xnorm
+    # a step of 0.1·‖x‖ moves T by a tenth of the seed's and s by a tenth of the domain
+    cT, cs = xnorm / T, xnorm / (2 * np.pi)
+    delta = 0.1 * xnorm  # trust radius on the step's scaled (x, T, s) norm
+    history = [rel]
+    if verbose:
+        print(f"    newton 0: residual {rel:.3e}  T {T:.4f}  s {s:+.4f}", flush=True)
+    for it in range(1, iters + 1):
+        if rel < tol:
+            break
+        F, t = (np.asarray(v) for v in problem.directions(x))
+        mv = problem.aug_matvec(x, T, s, F, t, cT, cs)
+        b = -np.concatenate([r, [0.0, 0.0]])
+        V, H, beta = arnoldi(mv, b, kmax, gmres_tol)
+        accepted = False
+        for _ in range(12):
+            y, model = hookstep(H, beta, delta)
+            step = V[:, : H.shape[1]] @ y
+            xn = x + jnp.asarray(step[: problem.n])
+            Tn, sn = T + float(step[-2]) / cT, s + float(step[-1]) / cs
+            if Tn < T_min:
+                delta *= 0.25
+                continue
+            rn = np.asarray(problem.residual(xn, Tn, sn))
+            if not np.all(np.isfinite(rn)):
+                delta *= 0.25
+                continue
+            actual = np.linalg.norm(r) - np.linalg.norm(rn)
+            predicted = np.linalg.norm(r) - model
+            ratio = actual / predicted if predicted > 0 else -1.0
+            if ratio < 0.1:
+                delta = 0.5 * min(delta, np.linalg.norm(y))
+                continue
+            at_edge = np.linalg.norm(y) > 0.99 * delta
+            if ratio > 0.75 and at_edge:
+                delta = min(2 * delta, 0.5 * xnorm)
+            elif ratio < 0.25:
+                delta *= 0.5
+            x, T, s, r = xn, Tn, sn, rn
+            accepted = True
+            break
+        rel = np.linalg.norm(r) / float(jnp.linalg.norm(x))
+        history.append(rel)
+        if verbose:
+            print(f"    newton {it}: residual {rel:.3e}  T {T:.4f}  s {s:+.4f}  krylov {H.shape[1]}  "
+                  f"trust {delta:.2e}{'' if accepted else '  (no step accepted)'}", flush=True)
+        if not accepted:
+            break
+    return P.unpack(x), T, s, float(rel), history
+
+
+def floquet(problem, w0, T, s, k=12):
+    """The `k` Floquet multipliers of largest modulus, by ARPACK on the monodromy's jvp."""
+    from scipy.sparse.linalg import LinearOperator, eigs
+
+    P = problem.P
+    x = P.pack(jnp.asarray(w0, P.cdtype))
+
+    def mv(v):
+        return np.asarray(problem.monodromy(x, T, s, jnp.asarray(np.real(v))))
+
+    op = LinearOperator((problem.n, problem.n), matvec=mv, dtype=np.float64)
+    vals = eigs(op, k=k, which="LM", return_eigenvectors=False, tol=1e-8)
+    return vals[np.argsort(-np.abs(vals))]
+
+
+def count_unstable(mult, neutral=2):
+    """Multipliers over 1 in modulus, less the `neutral` ones nearest 1 (time and x translation)."""
+    mods = np.abs(np.asarray(mult))
+    near = np.argsort(np.abs(mods - 1))[:neutral]
+    rest = np.delete(mods, near)
+    return int(np.sum(rest > 1))
+
+
+# -- the scan for near-returns -------------------------------------------------
+
+
+def low_box(flow, kmax):
+    """Flat indices of |n_x|, n_y <= kmax in the rfft layout, their n_x, and their Parseval weights."""
+    nx = np.round(np.fft.fftfreq(flow.n) * flow.n)
+    ny = np.fft.rfftfreq(flow.n) * flow.n
+    NX, NY = np.meshgrid(nx, ny, indexing="ij")
+    keep = (np.abs(NX) <= kmax) & (NY <= kmax)
+    idx = np.flatnonzero(keep)
+    return idx, NX.reshape(-1)[idx], np.asarray(flow.weight, np.float64).reshape(-1)[idx]
+
+
+def scan(flow, start, duration, every=SCAN_EVERY, max_T=SCAN_MAX_T, kmax=SCAN_KMAX):
+    """Kept states along a run of `duration` tu, and r(i, L) = min_s ‖τ_s ω_{i+L} − ω_i‖/‖ω_i‖ on the low modes."""
+    count = int(round(duration / (every * flow.dt)))
+
+    @jax.jit
+    def run(w):
+        def body(w, _):
+            w = flow.rollout(w, every)
+            return w, w
+
+        return jax.lax.scan(body, w, None, length=count)[1]
+
+    states = np.asarray(run(start))
+    idx, nx, wt = low_box(flow, kmax)
+    c = jnp.asarray(states.reshape(count, -1)[:, idx])
+    wt, nx = jnp.asarray(wt), jnp.asarray(nx)
+    norm2 = jnp.sum(wt * jnp.abs(c) ** 2, axis=1)
+    sgrid = 2 * np.pi * np.arange(256) / 256
+    # c(s) = Re Σ_k w conj(a_k) b_k e^{−i n_x s}: one matrix product over the n_x the box has
+    E = jnp.exp(-1j * nx[:, None] * sgrid[None, :])
+    lags = int(round(max_T / (every * flow.dt)))
+
+    @jax.jit
+    def at_lag(L):
+        a = c  # ω_i
+        b = jnp.roll(c, -L, axis=0)  # ω_{i+L}
+        corr = jnp.real((jnp.conj(a) * b * wt) @ E)  # (count, 256)
+        best = jnp.argmax(corr, axis=1)
+        d2 = norm2 + jnp.roll(norm2, -L) - 2 * jnp.max(corr, axis=1)
+        return jnp.sqrt(jnp.maximum(d2, 0) / norm2), jnp.asarray(sgrid)[best]
+
+    R, S = zip(*(at_lag(L) for L in range(1, lags + 1)))
+    R, S = np.stack([np.asarray(r) for r in R], 1), np.stack([np.asarray(x) for x in S], 1)
+    valid = count - np.arange(1, lags + 1)  # rows i with i + L inside the run
+    for j, v in enumerate(valid):
+        R[v:, j] = np.nan
+    return states, R, S
+
+
+def pick_seeds(R, S, dt_keep, min_T=SCAN_MIN_T, max_r=SEED_MAX_R, gap=2.0):
+    """Near-returns: local minima of r in (i, L) past r's first maximum in L, under max_r, one per cluster."""
+    count, lags = R.shape
+    cand = []
+    for i in range(count):
+        r = R[i]
+        if not np.isfinite(r).any():
+            continue
+        # skip the stretch where the state is still close to itself
+        up = np.flatnonzero(np.diff(r) < 0)
+        first_peak = up[0] if len(up) else lags
+        for L in range(max(first_peak, int(min_T / dt_keep)), lags - 1):
+            if np.isfinite(r[L]) and r[L] < max_r and r[L] <= r[L - 1] and r[L] <= r[L + 1]:
+                lo, hi = max(i - 1, 0), min(i + 2, count)
+                block = R[lo:hi, L - 1 : L + 2]
+                if r[L] <= np.nanmin(block):
+                    cand.append((r[L], i, L + 1, S[i, L]))
+    cand.sort()
+    seeds = []
+    for r, i, L, s in cand:
+        if all(abs(i - j) * dt_keep > gap or abs(L - M) * dt_keep > 0.5 for _, j, M, _ in seeds):
+            seeds.append((r, i, L, s))
+    return [dict(r=float(r), index=int(i), T=float(L * dt_keep), shift=float(sh)) for r, i, L, sh in seeds]
+
+
+# -- saving and loading --------------------------------------------------------
+
+
+def next_orbit_path():
+    ORBITS_DIR.mkdir(parents=True, exist_ok=True)
+    taken = [int(p.stem.split("_")[1]) for p in ORBITS_DIR.glob("orbit_*.npz")]
+    return ORBITS_DIR / f"orbit_{(max(taken) + 1 if taken else 0):03d}.npz"
+
+
+def orbit_path(name):
+    """An orbit by number (3, "003"), by name ("orbit_003") or by path."""
+    text = str(name)
+    if text.isdigit():
+        return ORBITS_DIR / f"orbit_{int(text):03d}.npz"
+    p = Path(text)
+    if p.suffix != ".npz":
+        p = ORBITS_DIR / f"{text}.npz"
+    return p
+
+
+def load_orbit(name):
+    p = orbit_path(name)
+    if not p.exists():
+        raise SystemExit(f"no orbit at {p}; find one with `.venv/bin/python kolmogorov/orbits_kolmogorov.py converge`")
+    with np.load(p) as data:
+        out = {k: data[k] for k in data.files}
+    out["path"] = str(p)
+    return out
+
+
+def trace_orbit(flow64, w0, T, s, steps, every=SNAP_EVERY):
+    """D along one period and ω̂ every `every` steps, from step 0 to steps − every."""
+    dt = T / steps
+
+    @jax.jit
+    def run(w):
+        def body(w, _):
+            nxt = flow64.step_dt(w, dt)
+            return nxt, (w, flow64.dissipation(w))
+
+        return jax.lax.scan(body, w, None, length=steps)
+
+    end, (ws, D) = run(jnp.asarray(w0, flow64.cdtype))
+    D = np.concatenate([np.asarray(D), [float(flow64.dissipation(end))]])
+    return np.asarray(ws)[::every], D
+
+
+# -- distance to an orbit ------------------------------------------------------
+
+
+class OrbitDistance:
+    """q(ω̂) = min over snapshot, symmetry and x shift of ‖ω − τ_s g ω_j‖ / ω_rms, over the low modes.
+
+    Built for one flow (its dtype and grid); `__call__` takes one state.
+    """
+
+    def __init__(self, flow, orbit, kmax=DIST_KMAX, grid=SHIFT_GRID, symmetries=True):
+        orb = load_orbit(orbit) if not isinstance(orbit, dict) else orbit
+        snaps = jnp.asarray(orb["snaps"], flow.cdtype)
+        gs = range(flow.num_symmetries) if symmetries else [0]
+        copies = jnp.concatenate([jax.vmap(lambda w, g=g: flow.symmetry(w, g))(snaps) for g in gs])
+        idx, nx, wt = low_box(flow, kmax)
+        rdt = flow.dtype
+        self.idx = jnp.asarray(idx)
+        self.templates = copies.reshape(copies.shape[0], -1)[:, idx]  # (G, B)
+        self.wt = jnp.asarray(wt, rdt)
+        self.nx = jnp.asarray(nx, rdt)
+        self.tnorm2 = jnp.sum(self.wt * jnp.abs(self.templates) ** 2, axis=1)
+        full = np.asarray(orb["snaps"]).reshape(len(orb["snaps"]), -1)
+        self.ref2 = float(np.mean(np.sum(np.asarray(flow.weight, np.float64).reshape(-1) * np.abs(full) ** 2, 1)))
+        # the box is |n_x| <= kmax by n_y <= kmax, a product: as (rows n_x, columns n_y) the
+        # cross-correlation sums over n_y first, and only the 2·kmax+1 row sums meet the shift grid
+        rows, cols = 2 * kmax + 1, kmax + 1
+        self.box = (rows, cols)
+        self.row_nx = jnp.asarray(np.asarray(nx).reshape(rows, cols)[:, 0], rdt)
+        self.sgrid = jnp.asarray(2 * np.pi * np.arange(grid) / grid, rdt)
+        self.spacing = 2 * np.pi / grid
+        self.E = jnp.exp(-1j * self.row_nx[:, None] * self.sgrid[None, :]).astype(flow.cdtype)
+        self.count = int(copies.shape[0])
+        self.tiny = float(jnp.finfo(rdt).tiny)
+
+    def _corr(self, a):
+        """C_g(n_x), (G, 2·kmax+1): Σ over n_y of w·conj(a)·φ_g, so that c_g(s) = Re Σ_{n_x} C_g e^{−i n_x s}."""
+        aw = (self.wt * jnp.conj(a)).reshape(self.box)
+        return jnp.einsum("grc,rc->gr", self.templates.reshape(-1, *self.box), aw)
+
+    def best(self, omega_hat):
+        """(q², g, s) at the nearest template and shift, without gradients.
+
+        Every template's shift is refined before any is chosen. Near the orbit
+        q² is ~1e-4, and a shift off by δs costs ~⟨n_x²⟩·δs² ≈ 10·δs² in it, so a
+        grid of 32 (δs up to 0.1) ranks the templates by its own error rather
+        than by their distance: choosing first and refining after picked the
+        wrong one, by up to 6× in q, on most states near the orbit.
+        """
+        a = jax.lax.stop_gradient(omega_hat).reshape(-1)[self.idx]
+        C = self._corr(a)
+        nx = self.row_nx
+        coarse = jnp.real(C @ self.E)  # (G, grid)
+        s = self.sgrid[jnp.argmax(coarse, axis=1)]
+        for _ in range(NEWTON_SHIFT):  # Newton on c_g(s), every template
+            ph = jnp.exp(-1j * nx[None, :] * s[:, None])
+            d1 = jnp.real(jnp.sum(-1j * nx * C * ph, axis=1))
+            d2 = jnp.real(jnp.sum(-(nx**2) * C * ph, axis=1))
+            # no further than a grid spacing: the maximum is within half of one of the grid's best point
+            step = jnp.where(d2 < 0, d1 / jnp.where(d2 < 0, d2, -1.0), 0.0)
+            s = s - jnp.clip(step, -self.spacing, self.spacing)
+        # ‖a − τ_s φ_g‖² itself, not ‖a‖² + ‖φ‖² − 2c: near the orbit that is 1e-4 of each
+        # term, and in float32 the difference of the terms is mostly rounding (q off by 3×)
+        rows = jnp.exp(-1j * nx[None, :] * s[:, None])  # (G, rows)
+        diff = a.reshape(self.box)[None] - self.templates.reshape(-1, *self.box) * rows[:, :, None]
+        d2 = jnp.sum(self.wt.reshape(self.box) * jnp.abs(diff) ** 2, axis=(1, 2))
+        g = jnp.argmin(d2)
+        return d2[g] / self.ref2, g, s[g]
+
+    def __call__(self, omega_hat):
+        _, g, s = self.best(omega_hat)
+        a = omega_hat.reshape(-1)[self.idx]
+        phi = self.templates[g] * jnp.exp(-1j * self.nx * s)
+        d2 = jnp.sum(self.wt * jnp.abs(a - phi) ** 2) / self.ref2
+        return jnp.sqrt(jnp.maximum(d2, self.tiny))
+
+
+# -- commands ------------------------------------------------------------------
+
+
+def cmd_scan(args):
+    flow = Kolmogorov(re=args.re, dt=args.dt, modes=(), dtype=jnp.float64)
+    starts = load_starts(flow.re, flow.n)["omega_hat"]
+    ORBITS_DIR.mkdir(parents=True, exist_ok=True)
+    all_seeds = []
+    for start_index in args.starts:
+        t0 = time.time()
+        states, R, S = scan(flow, jnp.asarray(starts[start_index], flow.cdtype), args.duration)
+        seeds = pick_seeds(R, S, SCAN_EVERY * flow.dt, max_r=args.max_r)
+        print(f"start {start_index}: {len(states)} states over {args.duration:g} tu, {len(seeds)} seeds "
+              f"under r {args.max_r:g}, {time.time() - t0:.0f}s", flush=True)
+        for sd in seeds:
+            sd["start"] = int(start_index)
+        # the run's states are 340 MB a 1000 tu: keep only those the seeds start from
+        keep = np.asarray(sorted({sd["index"] for sd in seeds}), int)
+        np.savez_compressed(ORBITS_DIR / f"scan_start{start_index}.npz", seed_index=keep, seed_states=states[keep],
+                            R=R.astype(np.float32), every=SCAN_EVERY, dt=flow.dt)
+        all_seeds += seeds
+    all_seeds.sort(key=lambda d: d["r"])
+    with open(ORBITS_DIR / "seeds.json", "w") as f:
+        json.dump(all_seeds, f, indent=1)
+    for sd in all_seeds[:30]:
+        print(f"  r {sd['r']:.3f}  T {sd['T']:6.2f}  s {sd['shift']:+.3f}  start {sd['start']} at "
+              f"{sd['index'] * SCAN_EVERY * flow.dt:7.1f} tu")
+
+
+def same_orbit(a, b, flow64):
+    """Whether two solutions are one: periods within 1e-3 (unless both are travelling waves, which
+    Newton finds at any T) and ω̂₀ of one within 1e-2 of the other's set."""
+    both_tw = orbit_kind(a) == "TW" and orbit_kind(b) == "TW"
+    if not both_tw and abs(a["T"] - b["T"]) > 1e-3 * max(a["T"], b["T"]):
+        return False
+    q = OrbitDistance(flow64, b)(jnp.asarray(a["omega0"], flow64.cdtype))
+    return float(q) < 1e-2  # the template spacing puts a floor of ~1e-3 under q, so this is loose enough
+
+
+def cmd_converge(args):
+    with open(ORBITS_DIR / "seeds.json") as f:
+        seeds = json.load(f)
+    seeds = [s for s in seeds if s["T"] <= args.max_T][args.skip : args.skip + args.count]
+    flow = Kolmogorov(re=args.re, dt=args.dt, modes=(), dtype=jnp.float64)
+    known = []
+    for p in sorted(ORBITS_DIR.glob("orbit_*.npz")):
+        o = load_orbit(p)
+        known.append(o)
+    scans = {}
+    for k, sd in enumerate(seeds):
+        if sd["start"] not in scans:
+            with np.load(ORBITS_DIR / f"scan_start{sd['start']}.npz") as data:
+                scans[sd["start"]] = dict(zip(data["seed_index"].tolist(), data["seed_states"]))
+        w0 = scans[sd["start"]][sd["index"]]
+        steps = int(round(sd["T"] / flow.dt))
+        print(f"seed {k + args.skip}: r {sd['r']:.3f}, T {sd['T']:.2f} ({steps} steps), s {sd['shift']:+.3f}", flush=True)
+        problem = OrbitProblem(flow, steps)
+        t0 = time.time()
+        w, T, s, rel, hist = newton(problem, w0, sd["T"], sd["shift"], iters=args.iters, kmax=args.kmax)
+        print(f"  {'converged' if rel < TOL else 'not converged'}: residual {rel:.2e}, T {T:.5f}, s {s:+.5f}, "
+              f"{time.time() - t0:.0f}s", flush=True)
+        if rel >= args.keep_tol:
+            continue
+        s = float(np.mod(s + np.pi, 2 * np.pi) - np.pi)
+        cand = {"omega0": np.asarray(w), "T": T, "shift": s}
+        dup = None
+        snaps, D = trace_orbit(flow, w, T, s, steps)
+        cand["snaps"] = snaps
+        # the floor between templates: q at the midpoints of the saved snapshots (~0 for a travelling wave)
+        mids, _ = trace_orbit(flow, flow.step_dt(jnp.asarray(w), T / steps * SNAP_EVERY / 2), T, s, steps)
+        dist = OrbitDistance(flow, {"snaps": snaps})
+        floor = float(np.max(np.asarray(jax.jit(lambda X: jax.lax.map(dist, X, batch_size=8))(jnp.asarray(mids)))))
+        cand["floor"] = floor
+        for o in known:
+            if same_orbit(cand, o, flow):
+                dup = o["path"]
+                break
+        if dup:
+            print(f"  the same orbit as {dup}")
+            continue
+        mult = floquet(problem, w, T, s, k=args.floquet)
+        unstable = count_unstable(mult)
+        # a check at half the step: the same orbit, from the same start, with twice the steps
+        half = OrbitProblem(flow, 2 * steps)
+        _, T2, s2, rel2, _ = newton(half, w, T, s, iters=6, kmax=args.kmax, verbose=False)
+        path = next_orbit_path()
+        np.savez_compressed(path, omega0=np.asarray(w), T=T, shift=s, steps=steps, residual=rel,
+                            multipliers=mult, unstable=unstable, D=D, snaps=snaps, snap_every=SNAP_EVERY,
+                            re=flow.re, n=flow.n, dt=T / steps, T_half_dt=T2, shift_half_dt=s2,
+                            residual_half_dt=rel2, floor=floor, seed=json.dumps(sd), history=np.asarray(hist))
+        cand["path"] = str(path)
+        known.append(cand)
+        mods = ", ".join(f"{abs(m):.4g}" for m in mult[:6])
+        print(f"  saved {path.name}: T {T:.4f}, s {s:+.4f}, mean D {D[:-1].mean():.4f}, {unstable} unstable "
+              f"(|Λ| {mods}), dt/2 gives T {T2:.5f} (residual {rel2:.1e}), template floor {floor:.1e}", flush=True)
+    write_list()
+
+
+def orbit_kind(o):
+    """TW: a travelling wave (the flow is the same state moving along x, so any T is a "period"); RPO: a
+    relative periodic orbit; PO: one that returns unshifted."""
+    if float(o["floor"]) < 1e-6:
+        return "TW"
+    return "PO" if abs(float(o["shift"])) < 1e-6 else "RPO"
+
+
+def write_list():
+    rows = []
+    for p in sorted(ORBITS_DIR.glob("orbit_*.npz")):
+        o = load_orbit(p)
+        mult = o["multipliers"]
+        lead = mult[np.argmax(np.abs(mult))]
+        rows.append({"orbit": p.stem, "kind": orbit_kind(o), "T": f"{float(o['T']):.5f}", "shift": f"{float(o['shift']):+.5f}",
+                     "mean_D": f"{np.mean(o['D'][:-1]):.5f}", "min_D": f"{np.min(o['D']):.5f}",
+                     "max_D": f"{np.max(o['D']):.5f}",
+                     # a travelling wave's time and x translations are one direction: one neutral multiplier
+                     "unstable": count_unstable(mult, neutral=1 if orbit_kind(o) == "TW" else 2),
+                     "lead_multiplier": f"{abs(lead):.4g}",
+                     "T_TL": f"{float(o['T']) / LYAPUNOV_TIME:.4f}",
+                     "growth_per_TL": f"{np.log(abs(lead)) / float(o['T']) * LYAPUNOV_TIME:.4f}",
+                     "growth_per_tu": f"{np.log(abs(lead)) / float(o['T']):.4f}",
+                     "residual": f"{float(o['residual']):.1e}", "T_half_dt": f"{float(o['T_half_dt']):.5f}",
+                     "floor": f"{float(o['floor']):.1e}"})
+    if not rows:
+        print("no orbits yet")
+        return rows
+    with open(ORBITS_DIR / "orbits.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    return rows
+
+
+def cmd_list(args):
+    for r in write_list():
+        print("  ".join(f"{k} {v}" for k, v in r.items()))
+
+
+def cmd_figure(args):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    stats = load_starts(args.re, N)
+    paths = sorted(ORBITS_DIR.glob("orbit_*.npz"))
+    if not paths:
+        raise SystemExit("no orbits yet")
+    fig, (ax, bx) = plt.subplots(1, 2, figsize=(12, 4.2), gridspec_kw={"width_ratios": [3, 1]}, sharey=True)
+    for p in paths:
+        o = load_orbit(p)
+        D = o["D"]
+        t = np.arange(len(D)) * float(o["dt"]) / LYAPUNOV_TIME
+        ax.plot(t, D, lw=1, label=f"{p.stem[6:]}: T {float(o['T']) / LYAPUNOV_TIME:.2f} T_L, {int(o['unstable'])} unst.")
+    flow = Kolmogorov(re=args.re, modes=(), dtype=jnp.float64)
+    D_starts = np.asarray(jax.vmap(flow.dissipation)(jnp.asarray(stats["omega_hat"], flow.cdtype)))
+    bx.hist(D_starts, bins=40, orientation="horizontal", color="0.6")
+    ax.set_xlabel("time along the orbit (Lyapunov times)")
+    ax.set_ylabel("dissipation D")
+    ax.legend(fontsize=7, ncol=2)
+    bx.set_xlabel("saved attractor starts")
+    fig.tight_layout()
+    out = ORBITS_DIR / "orbits_D.png"
+    fig.savefig(out, dpi=130)
+    print(out)
+
+
+
+def release_rate(q, dt, lo_factor=3.0, hi=0.1):
+    """The growth rate of q (per time unit) from where it passes lo_factor·q(0) to where it passes `hi`, or
+    the end, by a straight-line fit to log q."""
+    q = np.asarray(q, float)
+    q0 = q[0]
+    start = np.flatnonzero(q > lo_factor * q0)
+    stop = np.flatnonzero(q > hi)
+    if not len(start) or (len(stop) and stop[0] <= start[0] + 10) or len(q) <= start[0] + 10:
+        return float("nan")
+    i = start[0]
+    j = stop[0] if len(stop) else len(q)  # q never got to `hi`: fit to the end of the release
+    t = np.arange(i, j) * dt
+    return float(np.polyfit(t, np.log(q[i:j]), 1)[0])
+
+
+def cmd_control(args):
+    """Hold the flow on an orbit: from perturbed points of it (local) or from attractor starts (capture)."""
+    from kolmogorov_training import Controller, train_receding_horizon
+
+    orb = load_orbit(args.orbit)
+    dtype = jnp.float64 if args.fp64 else jnp.float32
+    flow = Kolmogorov(re=args.re, dt=args.dt, dtype=dtype, orbit=args.orbit)
+    dist = flow.orbit_distance()
+    T_orb = float(orb["T"])
+    lead = np.max(np.abs(orb["multipliers"]))
+    # times from here on are in Lyapunov times, as run_kolmogorov.py's are; the orbit's period
+    # and growth come out of Newton in the equations' time units, and are given in both
+    sigma = float(np.log(lead) / T_orb * LYAPUNOV_TIME)  # the orbit's own growth rate, per T_L
+    print(f"orbit {Path(orb['path']).stem}: T {T_orb / LYAPUNOV_TIME:.4f} T_L ({T_orb:.4f} tu), "
+          f"shift {float(orb['shift']):+.4f}, {int(orb['unstable'])} unstable, |Λ|max {lead:.4g} "
+          f"(growth {sigma:.4f}/T_L, {sigma / LYAPUNOV_TIME:.4f}/tu), "
+          f"mean D {np.mean(orb['D'][:-1]):.4f}; {flow.describe()}")
+
+    key = jax.random.PRNGKey(args.seed)
+    lrs = [float(x) for x in args.lr]
+    if args.mode == "local":
+        snaps = np.asarray(orb["snaps"])
+        phases = np.linspace(0, len(snaps), args.batch, endpoint=False).astype(int)
+        phases = np.tile(phases, len(lrs))  # every phase at every learning rate
+        flow64 = Kolmogorov(re=args.re, modes=(), dtype=jnp.float64)
+        rms = float(np.sqrt(dist.ref2))
+        keys = jnp.tile(jax.random.split(key, args.batch), (len(lrs), 1))
+        pert = np.stack([np.asarray(flow64.random_state(k, kmax=6, rms=args.eps * rms)) for k in keys])
+        starts = jnp.asarray(snaps[phases] + pert, flow.cdtype)
+        label = f"local eps {args.eps:g}"
+    else:
+        starts_all = load_starts(flow.re, flow.n)["omega_hat"]
+        starts = jnp.asarray(np.tile(starts_all[args.first : args.first + args.batch], (len(lrs), 1, 1)), flow.cdtype)
+        label = "capture"
+
+    ctrl = Controller(flow, window=args.lookahead, stride=args.stride, iters=args.iters, obs=args.obs,
+                      measure="orbit", objective=args.objective)
+    init = None
+    if args.init == "zero":
+        # a random first law pushes at ~0.01, which is enough on its own to knock the flow off a nearby orbit
+        B = starts.shape[0]
+        init = {"W": jnp.zeros((B, flow.num_modes, ctrl.obs_dim), flow.dtype),
+                "b": jnp.zeros((B, flow.num_modes), flow.dtype)}
+    t0 = time.time()
+    lane_lr = np.repeat(lrs, args.batch)
+    run = train_receding_horizon(ctrl, starts, duration=args.duration, learning_rate=lane_lr,
+                                 effort_weight=args.lam, threshold=args.threshold, softness=args.softness,
+                                 key=key, init=init, verbose=args.verbose, snap_every=1 if (args.film or args.film_lanes) else None)
+    elapsed = time.time() - t0
+    steps = int(run.steps.max())
+    _, Uq = ctrl.free_series(starts, steps)  # the same starts, no control
+    q, a = run.q, run.a[:-1]
+    a2 = np.sum(a**2, axis=-1)  # (steps, B)
+    dt = flow.dt
+    half = steps // 2
+    eps_q = args.eps_q
+
+    # the release test: from where the control left each lane, no control at all
+    rel_steps = int(round(args.release * LYAPUNOV_TIME / dt))
+    ends = jnp.asarray(run.end, flow.cdtype)
+
+    @jax.jit
+    def release(states):
+        def lane(w):
+            def body(w, _):
+                w = flow.step(w, None)
+                return w, dist(w)
+
+            return jax.lax.scan(body, w, None, length=rel_steps)[1]
+
+        return jax.vmap(lane)(states)
+
+    Rq = np.asarray(release(ends)).T  # (rel_steps, B)
+    Rq = np.concatenate([np.asarray(jax.vmap(dist)(ends))[None], Rq])
+
+    dt_TL = dt / LYAPUNOV_TIME
+    lanes = []
+    for i in range(starts.shape[0]):
+        on = q[1:, i] < eps_q
+        reach = np.flatnonzero(on)
+        held_from = None
+        # captured: q under eps_q from some step to the end
+        off = np.flatnonzero(~on)
+        if on[-1]:
+            held_from = 0 if not len(off) else int(off[-1] + 1)
+        lane = {
+            "lane": i,
+            "lr": float(lane_lr[i]),
+            "final_q": float(q[-1, i]),
+            "median_q_last_half": float(np.median(q[half:, i])),
+            "frac_on_last_half": float(np.mean(q[half + 1 :, i] < eps_q)),
+            "uncontrolled_frac_on": float(np.mean(Uq[1:, i] < eps_q)),
+            "uncontrolled_final_q": float(Uq[-1, i]),
+            "reach_TL": float(reach[0] * dt_TL) if len(reach) else float("nan"),
+            "held_from_TL": float(held_from * dt_TL) if held_from is not None else float("nan"),
+            "mean_a2": float(np.mean(a2[:, i])),
+            "mean_a2_first_quarter": float(np.mean(a2[: steps // 4, i])),
+            "mean_a2_last_quarter": float(np.mean(a2[3 * steps // 4 :, i])),
+            "release_q0": float(Rq[0, i]),
+            "release_rate": release_rate(Rq[:, i], dt_TL, lo_factor=2.0),  # per T_L
+            "dead": int(run.dead[i]),
+        }
+        lanes.append(lane)
+
+    def col(k):
+        return np.array([l[k] for l in lanes])
+
+    summary = {
+        "orbit": Path(orb["path"]).stem, "T_TL": T_orb / LYAPUNOV_TIME, "T_tu": T_orb, "growth_rate": sigma,
+        "mode": args.mode, "label": label, "release_TL": args.release,
+        "lanes": len(lanes), "duration_TL": args.duration, "periods": args.duration * LYAPUNOV_TIME / T_orb,
+        "lookahead": args.lookahead, "stride": args.stride, "iters": args.iters, "lam": args.lam,
+        "objective": args.objective, "threshold": args.threshold, "softness": args.softness, "obs": args.obs,
+        "init": args.init, "lr": lrs,
+        "eps": args.eps if args.mode == "local" else None, "eps_q": eps_q, "seconds": elapsed,
+        "held_to_end": int(np.sum(np.isfinite(col("held_from_TL")))),
+        "frac_on_last_half": float(col("frac_on_last_half").mean()),
+        "uncontrolled_frac_on": float(col("uncontrolled_frac_on").mean()),
+        "median_q_last_half": float(np.median(col("median_q_last_half"))),
+        "mean_a2_first_quarter": float(col("mean_a2_first_quarter").mean()),
+        "mean_a2_last_quarter": float(col("mean_a2_last_quarter").mean()),
+        "release_rate_median": float(np.nanmedian(col("release_rate"))),
+    }
+    print(f"{label}: {len(lanes)} lanes, {args.duration:g} T_L = {summary['periods']:.1f} periods, {elapsed:.0f}s")
+    by_lr = {}
+    for lr in lrs:
+        sel = [l for l in lanes if l["lr"] == lr]
+        by_lr[str(lr)] = {
+            "held_to_end": int(sum(np.isfinite(l["held_from_TL"]) for l in sel)),
+            "frac_on_last_half": float(np.mean([l["frac_on_last_half"] for l in sel])),
+            "median_q_last_half": float(np.median([l["median_q_last_half"] for l in sel])),
+            "mean_a2_last_quarter": float(np.mean([l["mean_a2_last_quarter"] for l in sel])),
+        }
+        print(f"  lr {lr:g}: " + "  ".join(f"{k} {v:.4g}" for k, v in by_lr[str(lr)].items()))
+    summary["by_lr"] = by_lr
+    for l in lanes:
+        print("  " + "  ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in l.items()))
+    print("summary: " + "  ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in summary.items()
+                                  if k != "by_lr"))
+
+    out = ORBITS_DIR / "control"
+    out.mkdir(parents=True, exist_ok=True)
+    stem = (f"{summary['orbit']}_{args.mode}" + (f"_eps{args.eps:g}" if args.mode == "local" else "")
+            + f"_la{args.lookahead:g}_lam{args.lam:g}_lr{'-'.join(f'{x:g}' for x in lrs)}_{args.objective}_T{args.duration:g}"
+            + (f"_{args.tag}" if args.tag else ""))
+    with open(out / f"{stem}.json", "w") as f:
+        json.dump({"summary": summary, "lanes": lanes}, f, indent=1)
+    np.savez_compressed(out / f"{stem}.npz", q=q, Uq=Uq, a=a, D=run.D, Rq=Rq, dt=dt)
+    plot_control(out / f"{stem}.png", q, Uq, a2, Rq, dt, summary)
+    plot_actions(out / f"{stem}_actions.png", a, dt, flow.modes, summary)
+    print(out / f"{stem}.png")
+
+    if args.film or args.film_lanes:
+        held = [l["lane"] for l in lanes if np.isfinite(l["held_from_TL"])][: args.film]
+        if args.film_lanes:  # these lanes, held or not
+            held = [i for i in args.film_lanes if 0 <= i < len(lanes)]
+        if not held:
+            print("no lane held the orbit to the end: nothing to film")
+        for i in held:
+            path = film_lane(ctrl, run, i, starts[i], orb, dist, Rq[:, i], args, out / f"{stem}_lane{i}")
+            print(path)
+
+
+
+def nearest_orbit_state(flow, orb, dist, omega_hat):
+    """The point of the orbit nearest ω̂, lined up with it: the snapshot, symmetry and x shift `dist` chose."""
+    _, g, s = dist.best(omega_hat)
+    M = len(orb["snaps"])
+    snaps = jnp.asarray(orb["snaps"], flow.cdtype)
+    j, m = g % M, g // M
+    w = jax.lax.switch(m, [lambda w, k=k: flow.symmetry(w, k) for k in range(flow.num_symmetries)], snaps[j])
+    return flow.shift_x(w, s), j
+
+
+def film_lane(ctrl, run, i, start, orb, dist, Rq, args, stem):
+    """A film of one lane: ω controlled, the orbit's nearest point, ω uncontrolled; then the control switched off."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib import animation
+
+    from kolmogorov_training import controlled_frames, uncontrolled_frames
+
+    flow, every, dt = ctrl.flow, args.frame_every, ctrl.flow.dt
+    if ctrl.stride % every:
+        raise SystemExit(f"-fe {every} must divide the stride {ctrl.stride}")
+    lane = run.lane(i)
+    steps = int(lane.steps[0])
+    on = controlled_frames(ctrl, lane, every)[: steps // every + 1]
+    rel_count = (len(Rq) - 1) // every
+    off = uncontrolled_frames(flow, np.asarray(run.end)[i : i + 1], every, rel_count)[0]
+    controlled = np.concatenate([on, off[1:]])
+    free = uncontrolled_frames(flow, np.asarray(start)[None], every, len(controlled) - 1)[0]
+
+    # the orbit's nearest point to each controlled frame (the picture is irfft2(ω̂), so rfft2 gives ω̂ back)
+    hats = jnp.fft.rfft2(jnp.asarray(controlled, flow.dtype)).astype(flow.cdtype)
+    near = jax.jit(lambda X: jax.lax.map(lambda w: nearest_orbit_state(flow, orb, dist, w), X, batch_size=16))
+    orbit_hat, phase = near(hats)
+    orbit_pics = np.asarray(jax.vmap(flow.vorticity)(orbit_hat))
+    phase = np.asarray(phase) * int(orb["snap_every"]) * float(orb["dt"])
+
+    t_on = np.arange(steps + 1) * dt / LYAPUNOV_TIME
+    t_all = np.arange(steps + len(Rq)) * dt / LYAPUNOV_TIME
+    q_all = np.concatenate([lane.q[:, 0], Rq[1:]])
+    a = lane.a[:-1, 0]
+    a_norm = np.sqrt(np.sum(a**2, axis=1))
+    # the uncontrolled run's q for the whole film, release included, at the frames' spacing
+    free_hats = jnp.fft.rfft2(jnp.asarray(free, flow.dtype)).astype(flow.cdtype)
+    Uq_frames = np.asarray(jax.jit(lambda X: jax.lax.map(dist, X, batch_size=16))(free_hats))
+    t_frames = np.arange(len(free)) * every * dt / LYAPUNOV_TIME
+    lim = float(np.quantile(np.abs(orbit_pics), 0.995))
+    colours = dict(cmap="RdBu_r", vmin=-lim, vmax=lim)
+
+    fig = plt.figure(figsize=(13, 8.6), dpi=100, layout="constrained")
+    gs = fig.add_gridspec(3, 3, height_ratios=[2.2, 1, 0.8])
+    images = []
+    titles = ("controlled", "nearest point of the orbit", "no control")
+    for col, (title, fields) in enumerate(zip(titles, (controlled, orbit_pics, free))):
+        ax = fig.add_subplot(gs[0, col])
+        images.append(ax.imshow(np.asarray(fields[0].T, np.float32), origin="lower", extent=(0, 2 * np.pi, 0, 2 * np.pi),
+                                interpolation="bilinear", **colours))
+        ax.set_title(title)
+        ax.set_xticks([])
+        ax.set_yticks([])
+    fig.colorbar(images[-1], ax=fig.axes[:3], shrink=0.8, label="vorticity ω")
+    qa = fig.add_subplot(gs[1, :])
+    released = len(Rq) > 1
+    qa.semilogy(t_all, q_all, color="C0", lw=1, label="controlled, then released" if released else "controlled")
+    qa.semilogy(t_frames, Uq_frames, color="0.6", lw=1, label="no control")
+    if released:
+        qa.axvspan(t_on[-1], t_all[-1], color="0.92", zorder=0)
+        qa.text(t_on[-1], 1.2, "  control off", va="bottom", fontsize=9)
+    qa.axhline(args.eps_q, color="k", ls=":", lw=0.8)
+    qa.set_ylabel("distance q")
+    qa.set_ylim(min(np.nanmin(q_all), np.nanmin(Uq_frames)) * 0.7, 3)
+    qa.set_xlim(0, t_all[-1])
+    qa.legend(loc="upper left", fontsize=8)
+    qmark = qa.axvline(0, color="k", lw=0.8)
+    aa = fig.add_subplot(gs[2, :], sharex=qa)
+    for j, k_mode in enumerate(flow.modes):
+        aa.plot(t_on[:-1], a[:, j], color=f"C{j + 1}", lw=0.8, label=f"a{k_mode}  (sin {k_mode}y)")
+    aa.set_yscale("symlog", linthresh=1e-3, linscale=0.5)
+    aa.axhline(0, color="0.5", lw=0.5)
+    aa.set_ylabel("action a_k")
+    aa.legend(loc="upper right", fontsize=7, ncol=len(flow.modes))
+    aa.set_xlabel("time (Lyapunov times)")
+    amark = aa.axvline(0, color="k", lw=0.8)
+    header = fig.suptitle("")
+    T_orb = float(orb["T"])
+
+    def draw(k):
+        for im, fields in zip(images, (controlled, orbit_pics, free)):
+            im.set_data(np.asarray(fields[k].T, np.float32))
+        tk = k * every * dt / LYAPUNOV_TIME
+        qmark.set_xdata([tk, tk])
+        amark.set_xdata([tk, tk])
+        state = "control on" if tk <= t_on[-1] else "control off"
+        header.set_text(f"{Path(orb['path']).stem} (period {T_orb / LYAPUNOV_TIME:.2f} T_L, "
+                        f"shift {float(orb['shift']):+.3f}): t = {tk:5.2f} T_L, {state};  "
+                        f"q = {q_all[min(k * every, len(q_all) - 1)]:.4f};  orbit phase {phase[k] / T_orb:4.2f} of a period")
+        return images + [qmark, amark, header]
+
+    film = animation.FuncAnimation(fig, draw, frames=len(controlled), blit=False)
+    if animation.writers.is_available("ffmpeg"):
+        path = f"{stem}.mp4"
+        film.save(path, writer=animation.FFMpegWriter(fps=args.fps, codec="h264", extra_args=["-pix_fmt", "yuv420p"]))
+    else:
+        path = f"{stem}.gif"
+        film.save(path, writer=animation.PillowWriter(fps=args.fps))
+    plt.close(fig)
+    return path
+
+
+def plot_actions(path, a, dt, modes, summary):
+    """Every action component against time, one panel per lane, on a symlog scale (signs and decades both)."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    a = np.asarray(a)  # (steps, B, modes)
+    B = a.shape[1]
+    cols = min(B, 4)
+    rows = -(-B // cols)
+    fig, axes = plt.subplots(rows, cols, figsize=(4.2 * cols, 2.8 * rows), sharex=True, sharey=True, squeeze=False)
+    t = np.arange(a.shape[0]) * dt / LYAPUNOV_TIME
+    for i in range(rows * cols):
+        ax = axes.flat[i]
+        if i >= B:
+            ax.axis("off")
+            continue
+        for j, k in enumerate(modes):
+            ax.plot(t, a[:, i, j], color=f"C{j + 1}", lw=0.6, label=f"a{k}")
+        ax.set_yscale("symlog", linthresh=1e-3, linscale=0.5)
+        ax.axhline(0, color="0.5", lw=0.5)
+        ax.set_title(f"lane {i}", fontsize=9)
+    for ax in axes[-1]:
+        ax.set_xlabel("time (Lyapunov times)")
+    for ax in axes[:, 0]:
+        ax.set_ylabel("action (symlog)")
+    axes.flat[0].legend(fontsize=7, ncol=len(modes))
+    fig.suptitle(f"{summary['orbit']} {summary['label']}: actions on the modes sin(k y)", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def plot_control(path, q, Uq, a2, Rq, dt, summary):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.2))
+    t = np.arange(len(q)) * dt / LYAPUNOV_TIME
+    ax = axes[0]
+    for i in range(q.shape[1]):
+        ax.semilogy(t, Uq[:, i], color="0.75", lw=0.7)
+        ax.semilogy(t, q[:, i], color=f"C{i % 10}", lw=0.9)
+    ax.axhline(summary["eps_q"], color="k", ls=":", lw=0.8)
+    ax.set_xlabel("time (Lyapunov times)")
+    ax.set_ylabel("distance from the orbit q")
+    ax.set_title(f"{summary['orbit']} {summary['label']}: controlled (colour), uncontrolled (grey)", fontsize=9)
+    ax = axes[1]
+    for i in range(a2.shape[1]):
+        ax.semilogy(t[:-1], np.maximum(a2[:, i], 1e-12), color=f"C{i % 10}", lw=0.7)
+    ax.set_xlabel("time (Lyapunov times)")
+    ax.set_ylabel("‖a‖²")
+    ax.set_title(f"effort (λ {summary['lam']:g})", fontsize=9)
+    ax = axes[2]
+    tr = np.arange(len(Rq)) * dt / LYAPUNOV_TIME
+    for i in range(Rq.shape[1]):
+        ax.semilogy(tr, Rq[:, i], color=f"C{i % 10}", lw=0.8)
+    q0 = np.nanmedian(Rq[0])
+    ax.semilogy(tr, q0 * np.exp(summary["growth_rate"] * tr), "k--", lw=1, label=f"orbit's growth {summary['growth_rate']:.3f}/T_L")
+    ax.set_ylim(top=2)
+    ax.set_xlabel("Lyapunov times after the control is switched off")
+    ax.set_ylabel("q")
+    ax.legend(fontsize=8)
+    ax.set_title(f"release: fitted rate {summary['release_rate_median']:.3f}/T_L (median)", fontsize=9)
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+
+
+
+def cmd_reach(args):
+    """How strongly each actuated mode reaches the orbit's unstable Floquet directions, along the orbit.
+
+    With M = τ_s DΦ_T the monodromy and ℓ a left eigenvector of it (Mᵀℓ = Λℓ, |Λ| > 1), a kick δω
+    at phase t changes the unstable amplitude one period later by ⟨ℓ(t), δω⟩, with ℓ(t) =
+    (τ_s DΦ_{T−t})ᵀ ℓ. For a unit of control mode j held for a time dt, δω = dt·B_j, B_j its
+    vorticity source. If ⟨ℓ(t), B_j⟩ is zero at every t for every j, no law on these modes can hold
+    the orbit (to first order); if it is not, the unstable pair is controllable and a periodic linear
+    feedback can stabilise it. Reported: |⟨ℓ(t), B_j⟩| over |ℓ(t)|·|B_j|, the fraction of the
+    unstable direction a mode lies along, at each phase.
+    """
+    from scipy.sparse.linalg import LinearOperator, eigs
+
+    orb = load_orbit(args.orbit)
+    flow = Kolmogorov(re=args.re, dtype=jnp.float64)
+    steps, T, s = int(orb["steps"]), float(orb["T"]), float(orb["shift"])
+    prob = OrbitProblem(flow, steps)
+    P = prob.P
+    x0 = P.pack(jnp.asarray(orb["omega0"], flow.cdtype))
+    dt = T / steps
+
+    def segment(x, n):
+        """The packed flow map over n steps of the orbit's dt, then the orbit's shift."""
+        return P.pack(flow.shift_x(flow.rollout_dt(P.unpack(x), n, dt), s))
+
+    _, pull = jax.vjp(lambda y: segment(y, steps), x0)
+    pull = jax.jit(pull)
+
+    def mv(v):
+        return np.asarray(pull(jnp.asarray(np.real(v)))[0])
+
+    op = LinearOperator((P.size, P.size), matvec=mv, dtype=np.float64)
+    vals, vecs = eigs(op, k=args.k, which="LM", tol=1e-8)
+    order = np.argsort(-np.abs(vals))
+    vals, vecs = vals[order], vecs[:, order]
+    print(f"orbit {Path(orb['path']).stem}: T {T:.4f}; adjoint multipliers |Λ| " +
+          ", ".join(f"{abs(v):.4g}" for v in vals))
+    unstable = [i for i in range(len(vals)) if abs(vals[i]) > 1.0001]
+    B = np.stack([np.asarray(P.pack(flow.equation.control_basis[j])) for j in range(flow.num_modes)])
+    Bn = np.linalg.norm(B, axis=1)
+
+    # ℓ(t) for t at `phases` points along the orbit: pull ℓ back over the steps from t to T
+    phases = np.linspace(0, steps, args.phases, endpoint=False).astype(int)
+    xs = [x0]
+    stepper = jax.jit(lambda y, n: P.pack(flow.rollout_dt(P.unpack(y), n, dt)), static_argnums=1)
+    for a, b in zip(phases[:-1], phases[1:]):
+        xs.append(stepper(xs[-1], int(b - a)))
+    table = {}
+    for i in unstable:
+        ell = vecs[:, i]
+        rows, gains = [], []
+        for xk, k in zip(xs, phases):
+            _, back = jax.vjp(lambda y, n=int(steps - k): segment(y, n), xk)
+            parts = [np.asarray(back(jnp.asarray(part))[0]) for part in (ell.real, ell.imag)]
+            lt = parts[0] + 1j * parts[1]
+            proj = np.abs(B @ np.conj(lt)) / (np.linalg.norm(lt) * Bn)
+            rows.append(proj)
+            gains.append(np.abs(B @ np.conj(lt)) / np.linalg.norm(ell))
+        rows = np.array(rows)  # (phases, modes)
+        # what holding the flow at q = 0.01 would take: the unstable amplitude grows at σ = ln|Λ|/T and one
+        # unit of mode j moves it at gain_j(t) per unit time (ℓ normalised at the period's end), so at the
+        # best phase and mode a ≈ σ·c / gain with c = 0.01·(the orbit's rms ‖ω̂‖, packed)
+        gain = np.array(gains)
+        sigma = np.log(abs(vals[i])) / T
+        w_rms = float(np.sqrt(np.mean([float(jnp.sum(P.pack(jnp.asarray(w, flow.cdtype)) ** 2)) for w in orb["snaps"]])))
+        a_best = sigma * 0.01 * w_rms / gain.max()
+        a_typical = sigma * 0.01 * w_rms / gain.mean()
+        print(f"  to hold q = 0.01 against growth {sigma * LYAPUNOV_TIME:.4f}/T_L: |a| ≈ {a_best:.3g} at the best phase and mode, "
+              f"{a_typical:.3g} with the mean gain (linear in q: a tenth of that at q = 0.001)")
+        table[f"{vals[i]:.4g}"] = rows
+        print(f"  Λ = {vals[i]:.4g} (|Λ| {abs(vals[i]):.4g}): |⟨ℓ(t), B_j⟩|/(|ℓ||B_j|), max over the orbit per mode "
+              + ", ".join(f"k={m}: {rows[:, j].max():.2e}" for j, m in enumerate(flow.modes))
+              + f"; mean over phases {rows.mean():.2e}")
+    out = ORBITS_DIR / "control"
+    out.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(out / f"{Path(orb['path']).stem}_reach.npz", phases=phases * dt, modes=np.asarray(flow.modes),
+                        multipliers=vals, **{f"unstable_{n}": r for n, r in enumerate(table.values())})
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("scan", "converge", "list", "figure", "control", "reach"):
+        p = sub.add_parser(name)
+        p.add_argument("-re", "--re", type=float, default=RE)
+        p.add_argument("-dt", "--dt", type=float, default=DT)
+        if name == "scan":
+            p.add_argument("--starts", type=int, nargs="+", default=[0])
+            p.add_argument("--duration", type=float, default=500.0, help="time units per start")
+            p.add_argument("--max_r", type=float, default=SEED_MAX_R)
+        if name == "converge":
+            p.add_argument("-n", "--count", type=int, default=10, help="seeds to try, best first")
+            p.add_argument("--skip", type=int, default=0, help="seeds to pass over first")
+            p.add_argument("--max_T", type=float, default=SCAN_MAX_T)
+            p.add_argument("--iters", type=int, default=40)
+            p.add_argument("--kmax", type=int, default=120, help="Krylov dimension per Newton step")
+            p.add_argument("--keep_tol", type=float, default=TOL, help="save orbits with residual under this")
+            p.add_argument("--floquet", type=int, default=12)
+        if name == "reach":
+            p.add_argument("-orb", "--orbit", required=True)
+            p.add_argument("-k", type=int, default=8, help="adjoint eigenvalues to find")
+            p.add_argument("--phases", type=int, default=24)
+        if name == "control":
+            p.add_argument("-orb", "--orbit", required=True, help="orbit number")
+            p.add_argument("--mode", choices=("local", "capture"), default="local")
+            p.add_argument("--eps", type=float, default=1e-2, help="local: perturbation, relative to the orbit's rms ω")
+            p.add_argument("-B", "--batch", type=int, default=8)
+            p.add_argument("--first", type=int, default=0, help="capture: first attractor start")
+            p.add_argument("-T", "--duration", type=float, default=8.0, help="Lyapunov times")
+            p.add_argument("-la", "--lookahead", type=float, default=1.0)
+            p.add_argument("-st", "--stride", type=int, default=50)
+            p.add_argument("-i", "--iters", type=int, default=3)
+            p.add_argument("-lr", "--lr", nargs="+", default=["1e-3"], help="one or more: lanes for each")
+            p.add_argument("-lam", "--lam", type=float, default=0.1)
+            p.add_argument("-obj", "--objective", default="hold", choices=("hold", "min", "below"))
+            p.add_argument("-dth", "--threshold", type=float, default=0.0)
+            p.add_argument("-soft", "--softness", type=float, default=0.05)
+            p.add_argument("--eps_q", type=float, default=0.05, help="on the orbit: q under this")
+            p.add_argument("--release", type=float, default=10.0, help="Lyapunov times uncontrolled after the run")
+            p.add_argument("-obs", "--obs", default="speed", choices=("speed", "uv", "modes"))
+            p.add_argument("-seed", "--seed", type=int, default=0)
+            p.add_argument("--init", choices=("zero", "random"), default="zero", help="the first window's law")
+            p.add_argument("--film", type=int, default=0, help="film up to this many lanes that held the orbit")
+            p.add_argument("--film_lanes", type=int, nargs="+", default=None,
+                           help="film these lanes (numbers), whether or not they held, in place of --film")
+            p.add_argument("-fe", "--frame_every", type=int, default=25, help="steps between film frames")
+            p.add_argument("--fps", type=int, default=30)
+            p.add_argument("--tag", default="")
+            p.add_argument("--fp64", action="store_true")
+            p.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    {"scan": cmd_scan, "converge": cmd_converge, "list": cmd_list, "figure": cmd_figure,
+     "control": cmd_control, "reach": cmd_reach}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()
