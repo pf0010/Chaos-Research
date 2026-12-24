@@ -102,7 +102,11 @@ def run_setting(lanes, eps, chunk):
     seeds = [v["seed"] for v, _, _ in lanes]
     data = [np.load(p) for _, _, p in lanes]
     steps = min(len(z["a"]) - 1 for z in data)
-    windows = steps // ctrl.stride
+    # every window that acted, the last one too when the run ends part-way through its stride: its law is
+    # then played on to the end of the stride and the series cut back to the run's own steps. Counted in
+    # whole strides only, a run that is not a whole number of them came back a different length from the
+    # series it is set against
+    windows = -(-steps // ctrl.stride)
     W = np.stack([z["W"][:windows] for z in data], axis=1)
     b = np.stack([z["b"][:windows] for z in data], axis=1)
     acts = np.stack([np.nan_to_num(z["a"][:steps]) for z in data], axis=1)
@@ -116,6 +120,7 @@ def run_setting(lanes, eps, chunk):
     open_nudged = score(q)
     _, q = frozen_laws(ctrl, np.concatenate([s0, s_nudged]), np.concatenate([W, W], 1), np.concatenate([b, b], 1),
                        v0["measure"], v0["point"])
+    q = q[: steps + 1]
     own_exact, own_nudged = score(q[:, :n]), score(q[:, n:])
     own_dev = float(np.nanmax(np.abs(q[:, :n] - np.stack([z["q"][: steps + 1] for z in data], 1))))
 
@@ -126,6 +131,7 @@ def run_setting(lanes, eps, chunk):
         part = jobs[lo: lo + chunk]
         _, q = frozen_laws(ctrl, s0[[j for _, j in part]], W[:, [i for i, _ in part]], b[:, [i for i, _ in part]],
                            v0["measure"], v0["point"])
+        q = q[: steps + 1]
         for k, (i, j) in enumerate(part):
             S[i, j] = score(q[:, k : k + 1])[0]
     return seeds, open_nudged, own_exact, own_nudged, own_dev, S
