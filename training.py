@@ -579,7 +579,9 @@ def train_policy_batched(
     (task, λ·effort, total) -- the same three series the scalar loop recorded --
     and grad_norm (iters, batch, 3) the 2-norms of each lane's gradient in
     (w, b) from the same three terms, taken before the optimizer step. An
-    unpenalized run trains on the task alone, so its λ·effort column is zero.
+    unpenalized run trains on the task alone: the λ·effort column of grad_norm
+    is then zero, while history still logs λ·effort as a number beside a total
+    that is the task alone, so its first two columns do not sum to its third.
     With `record_params` a fifth element follows: (iters, batch, 4) of
     (w₁, w₂, w₃, b) as they stood when each iteration's gradient was taken.
     """

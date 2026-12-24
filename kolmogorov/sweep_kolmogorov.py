@@ -619,7 +619,14 @@ def main(argv=None):
     base = {p.name: getattr(args, p.name) for p in KPARAMS}
     base["modes"] = tuple(base["modes"])
     base["point"] = tuple(base["point"])
-    axes = dict(parse_axis(s) for s in args.sweep) or {"seed": list(range(8))}
+    axes = {}
+    for spec in args.sweep:
+        name, values = parse_axis(spec)
+        # as sweep.py: a second -sw of one parameter would otherwise replace the first without a word
+        if name in axes:
+            raise SystemExit(f"{name} is swept twice")
+        axes[name] = values
+    axes = axes or {"seed": list(range(8))}
     grid = build_grid(axes, base)
     for point in grid:
         # a threshold and softness left out follow the point's own measure

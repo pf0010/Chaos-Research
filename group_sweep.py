@@ -87,13 +87,32 @@ def mean(v):
     return statistics.mean(v) if v else None
 
 
+def t95(df):
+    """The two-sided 95% Student t critical value for `df` degrees of freedom.
+
+    From the table as far as it goes. Past it, the normal value with its first
+    three corrections in 1/df (Cornish-Fisher), which is within 1e-5 of the
+    exact value from 31 degrees on. The normal value alone is 4% short there:
+    1.960 for the 2.040 an ensemble of 32 starts should get.
+    """
+    if df <= len(T95):
+        return T95[df - 1]
+
+    z = 1.959964
+
+    return (
+        z
+        + (z**3 + z) / (4 * df)
+        + (5 * z**5 + 16 * z**3 + 3 * z) / (96 * df**2)
+        + (3 * z**7 + 19 * z**5 + 17 * z**3 - 15 * z) / (384 * df**3)
+    )
+
+
 def ci95(v):
     if len(v) < 2:
         return None
 
-    t = T95[len(v) - 2] if len(v) - 1 <= len(T95) else 1.96
-
-    return t * statistics.stdev(v) / len(v) ** 0.5
+    return t95(len(v) - 1) * statistics.stdev(v) / len(v) ** 0.5
 
 
 def slope(xs, ys):
