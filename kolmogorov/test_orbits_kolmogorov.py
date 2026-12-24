@@ -170,13 +170,13 @@ def test_the_fast_distance_is_the_exhaustive_one_near_the_orbit_in_float32():
 
 
 def test_the_shortlist_finds_what_every_template_finds():
-    # the distance refines the 64 templates its shift grid ranks nearest and never looks at the rest: near
+    # the distance refines the 256 templates its shift grid ranks nearest and never looks at the rest: near
     # the templates the one that every template refined would have given is among them, and far from
     # them, where q only has to say "far", a shortlist can miss by little and cannot come out nearer
     flow = _flow()
     snaps = _segment(flow)
     every, kept = OrbitDistance(flow, {"snaps": snaps}, keep=0), OrbitDistance(flow, {"snaps": snaps})
-    assert every.keep == every.count == 16 * len(snaps) and kept.keep == 64
+    assert every.keep == every.count == 16 * len(snaps) and kept.keep == 256
     rng = np.random.default_rng(0)
     far = [_state(flow, i) for i in range(2, 8)]
     near = []
@@ -189,6 +189,30 @@ def test_the_shortlist_finds_what_every_template_finds():
     q_kept = np.asarray(jax.jit(lambda X: jax.lax.map(kept, X, batch_size=6))(X))
     assert np.max(np.abs(q_kept[:24] / q_every[:24] - 1)) < 1e-9
     assert np.all(q_kept >= q_every * (1 - 1e-12)) and np.max(q_kept / q_every - 1) < 1e-2
+
+
+def test_the_shortlist_finds_the_nearest_point_of_the_saved_orbits():
+    # the stand-in templates above are too few and too unlike each other to need a long shortlist. orbit_001,
+    # 210 snapshots that nearly repeat, needs one: 64 gave one near state in seven the wrong template
+    paths = sorted(ORBITS_DIR.glob("orbit_*.npz"))
+    if not paths:
+        print("  (skipped: no saved orbit)")
+        return
+    flow = _flow()
+    far = jnp.asarray(load_starts()["omega_hat"], flow.cdtype)
+    for path in paths:
+        orb = load_orbit(path)
+        if float(orb["re"]) != float(flow.re) or int(orb["n"]) != int(flow.n):
+            continue
+        snaps, rng, near = jnp.asarray(orb["snaps"]), np.random.default_rng(0), []
+        for k in range(200):
+            w = flow.shift_x(flow.symmetry(snaps[rng.integers(len(snaps))], int(rng.integers(16))),
+                             float(rng.uniform(0, 2 * np.pi)))
+            near.append(w + 10 ** rng.uniform(-3, -1.5) * (far[k % len(far)] - w))
+        q_every, q_kept = (np.asarray(jax.jit(lambda X, d=d: jax.lax.map(d, X, batch_size=20))(jnp.stack(near)))
+                           for d in (OrbitDistance(flow, orb, keep=0), OrbitDistance(flow, orb)))
+        off = q_kept / q_every - 1
+        assert np.max(off) < 1e-2, (path.name, int(np.sum(off > 1e-2)), float(np.max(off)))
 
 
 def test_a_lane_is_keyed_by_its_orbits_snapshots():

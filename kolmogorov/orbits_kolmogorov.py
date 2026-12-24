@@ -43,7 +43,7 @@ x shifts is nearest:
 
 over the modes |n_x|, n_y <= 10 (99.94% of the enstrophy), with ω_rms the
 orbit's own rms ‖ω‖. The shift is found on a grid of 32 and refined by three
-Newton steps on the cross-correlation, for the 64 templates the grid ranks
+Newton steps on the cross-correlation, for the 256 templates the grid ranks
 nearest, before any is chosen, and held fixed for the gradient (at the best
 shift the distance's derivative in s is zero, so nothing is lost).
 Snapshots are 0.05 time units apart, which leaves a floor of a few 1e-3
@@ -73,7 +73,7 @@ SEED_MAX_R = 0.3
 SNAP_EVERY = 5  # steps between saved templates along an orbit: 0.05 tu
 DIST_KMAX = 10
 SHIFT_GRID = 32
-DIST_KEEP = 64  # templates refined and measured in full, of all that the shift grid ranks; 0 for every one
+DIST_KEEP = 256  # templates refined and measured in full, of all that the shift grid ranks; 0 for every one
 NEWTON_SHIFT = 3  # Newton steps on each template's shift after the grid search
 TOL = 1e-10
 STALL = 5  # Newton steps: a residual that falls by under 1% over this many is going nowhere
@@ -493,11 +493,11 @@ class OrbitDistance:
         best are refined and measured; the rest never are. That is where the
         time went: three exponentials a row of every template and a full
         difference from every template, at every step of every lane, were some
-        twenty solver steps an evaluation for an orbit of 104 snapshots. With 64 kept
-        the answer is the same (the one every template gives, to rounding, on
-        each of 920 states an orbit; on a travelling wave, whose snapshots are
-        one state shifted, a far state in a thousand takes a symmetric copy
-        0.02% further) at a sixth of the time.
+        twenty solver steps an evaluation for an orbit of 104 snapshots. With 256
+        kept, q is within 0.1% of the one every template gives on each of 4000
+        states an orbit, near and far, for the four orbits saved. 64 were too few
+        for orbit_001 (3360 templates): one state in seven near it got a wrong
+        template, and a q up to 90× too large; 128 still missed some.
         """
         a = jax.lax.stop_gradient(omega_hat).reshape(-1)[self.idx]
         C = self._corr(a)
