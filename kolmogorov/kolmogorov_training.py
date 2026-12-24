@@ -860,6 +860,18 @@ def _choice(known, what):
     return parse
 
 
+def _parse_orbit(text):
+    """An orbit as a run names it: its number, as text. "3", "003" and "orbit_003" are orbit 3 and are
+    filed and reused as one; the name goes into file names, which a path cannot."""
+    text = str(text).strip()
+    if not text:
+        return ""
+    stem = text[len("orbit_"):] if text.startswith("orbit_") else text
+    if not stem.isdigit():
+        raise SystemExit(f"-orb takes an orbit's number (plots/kolmogorov/orbits/orbit_NNN.npz); got {text!r}")
+    return str(int(stem))
+
+
 def _parse_modes(text):
     if isinstance(text, (list, tuple)):
         return tuple(int(k) for k in text)
@@ -904,7 +916,7 @@ KPARAMS = (
     Param("point", "pt", "-pt", "point (x, y; fractions of the domain)", POINT, _parse_point,
           lambda v: "x".join(decimal_tag(c) for c in v), show=lambda v: ",".join(f"{c:g}" for c in v)),
     # the periodic orbit the "orbit" measure is the distance from (orbits_kolmogorov.py), by number
-    Param("orbit", "orb", "-orb", "periodic orbit (number)", "", str, str),
+    Param("orbit", "orb", "-orb", "periodic orbit (number)", "", _parse_orbit, str),
 )
 
 KBY_NAME = {p.name: p for p in KPARAMS}

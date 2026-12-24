@@ -182,7 +182,7 @@ def main(argv=None):
     parser.add_argument("-pt", "--point", type=float, nargs=2, default=list(d["point"]), metavar=("X", "Y"),
                         help="where -q point reads ω and where -q mix puts its drop of dye, as fractions of "
                              "the domain (default: 0.5 0.5)")
-    parser.add_argument("-orb", "--orbit", default=d["orbit"],
+    parser.add_argument("-orb", "--orbit", default=d["orbit"], type=KBY_NAME["orbit"].parse,
                         help="with -q orbit: the periodic orbit (number, orbits_kolmogorov.py) to hold the flow on")
     parser.add_argument("-re", "--re", type=float, default=d["re"])
     parser.add_argument("-dt", "--dt", type=float, default=d["dt"], help="time step in time units (default: %(default)s)")
