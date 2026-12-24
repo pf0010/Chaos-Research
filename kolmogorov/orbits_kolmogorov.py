@@ -52,6 +52,7 @@ between them: `floor` in the saved file is its largest value along the orbit.
 import argparse
 import csv
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -582,7 +583,7 @@ def cmd_converge(args):
             print(f"  the same orbit as {dup}")
             continue
         mult = floquet(problem, w, T, s, k=args.floquet)
-        unstable = count_unstable(mult)
+        unstable = count_unstable(mult, neutral=1 if orbit_kind(cand) == "TW" else 2)
         # a check at half the step: the same orbit, from the same start, with twice the steps
         half = OrbitProblem(flow, 2 * steps)
         _, T2, s2, rel2, _ = newton(half, w, T, s, iters=6, kmax=args.kmax, verbose=False)
@@ -607,6 +608,12 @@ def orbit_kind(o):
     return "PO" if abs(float(o["shift"])) < 1e-6 else "RPO"
 
 
+def unstable_count(o):
+    """The orbit's unstable directions, from its saved multipliers: a travelling wave's time and x
+    translations are one direction, so it has one neutral multiplier where a periodic orbit has two."""
+    return count_unstable(o["multipliers"], neutral=1 if orbit_kind(o) == "TW" else 2)
+
+
 def write_list():
     rows = []
     for p in sorted(ORBITS_DIR.glob("orbit_*.npz")):
@@ -616,8 +623,7 @@ def write_list():
         rows.append({"orbit": p.stem, "kind": orbit_kind(o), "T": f"{float(o['T']):.5f}", "shift": f"{float(o['shift']):+.5f}",
                      "mean_D": f"{np.mean(o['D'][:-1]):.5f}", "min_D": f"{np.min(o['D']):.5f}",
                      "max_D": f"{np.max(o['D']):.5f}",
-                     # a travelling wave's time and x translations are one direction: one neutral multiplier
-                     "unstable": count_unstable(mult, neutral=1 if orbit_kind(o) == "TW" else 2),
+                     "unstable": unstable_count(o),
                      "lead_multiplier": f"{abs(lead):.4g}",
                      "T_TL": f"{float(o['T']) / LYAPUNOV_TIME:.4f}",
                      "growth_per_TL": f"{np.log(abs(lead)) / float(o['T']) * LYAPUNOV_TIME:.4f}",
@@ -654,7 +660,7 @@ def cmd_figure(args):
         o = load_orbit(p)
         D = o["D"]
         t = np.arange(len(D)) * float(o["dt"]) / LYAPUNOV_TIME
-        ax.plot(t, D, lw=1, label=f"{p.stem[6:]}: T {float(o['T']) / LYAPUNOV_TIME:.2f} T_L, {int(o['unstable'])} unst.")
+        ax.plot(t, D, lw=1, label=f"{p.stem[6:]}: T {float(o['T']) / LYAPUNOV_TIME:.2f} T_L, {unstable_count(o)} unst.")
     flow = Kolmogorov(re=args.re, modes=(), dtype=jnp.float64)
     D_starts = np.asarray(jax.vmap(flow.dissipation)(jnp.asarray(stats["omega_hat"], flow.cdtype)))
     bx.hist(D_starts, bins=40, orientation="horizontal", color="0.6")
@@ -698,7 +704,7 @@ def cmd_control(args):
     # and growth come out of Newton in the equations' time units, and are given in both
     sigma = float(np.log(lead) / T_orb * LYAPUNOV_TIME)  # the orbit's own growth rate, per T_L
     print(f"orbit {Path(orb['path']).stem}: T {T_orb / LYAPUNOV_TIME:.4f} T_L ({T_orb:.4f} tu), "
-          f"shift {float(orb['shift']):+.4f}, {int(orb['unstable'])} unstable, |Λ|max {lead:.4g} "
+          f"shift {float(orb['shift']):+.4f}, {unstable_count(orb)} unstable, |Λ|max {lead:.4g} "
           f"(growth {sigma:.4f}/T_L, {sigma / LYAPUNOV_TIME:.4f}/tu), "
           f"mean D {np.mean(orb['D'][:-1]):.4f}; {flow.describe()}")
 
@@ -947,12 +953,42 @@ def film_lane(ctrl, run, i, start, orb, dist, Rq, args, stem):
                         f"q = {q_all[min(k * every, len(q_all) - 1)]:.4f};  orbit phase {phase[k] / T_orb:4.2f} of a period")
         return images + [qmark, amark, header]
 
-    film = animation.FuncAnimation(fig, draw, frames=len(controlled), blit=False)
     if animation.writers.is_available("ffmpeg"):
         path = f"{stem}.mp4"
-        film.save(path, writer=animation.FFMpegWriter(fps=args.fps, codec="h264", extra_args=["-pix_fmt", "yuv420p"]))
+        # Blitted: the curves, legends and ticks are rendered once and kept, and a frame redraws only the
+        # pictures, the two cursors and the heading, with what lies over them, straight into ffmpeg.
+        # FuncAnimation.save lays out and renders the whole figure twice a frame, nearly all of a film's time.
+        draw(0)  # the heading has its text when the figure is laid out
+        moving = []
+        for im in images:
+            moving += [im, *im.axes.spines.values()]
+        moving += [qmark, *qa.texts, *qa.spines.values(), qa.get_legend(),
+                   amark, *aa.spines.values(), aa.get_legend(), header]
+        for artist in moving:
+            artist.set_animated(True)
+        for _ in range(3):  # constrained layout settles over a couple of draws
+            fig.canvas.draw()
+        fig.set_layout_engine("none")  # and stays as it is: nothing that moves changes it
+        background = fig.canvas.copy_from_bbox(fig.bbox)
+        width, height = fig.canvas.get_width_height()
+        ffmpeg = subprocess.Popen(
+            [plt.rcParams["animation.ffmpeg_path"], "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba",
+             "-s", f"{width}x{height}", "-r", str(args.fps), "-i", "-",
+             # h264 wants even sides; this figure's are, and the pad keeps it so if its size ever changes
+             "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-vcodec", "h264", "-pix_fmt", "yuv420p", path],
+            stdin=subprocess.PIPE)
+        for k in range(len(controlled)):
+            draw(k)
+            fig.canvas.restore_region(background)
+            for artist in moving:
+                fig.draw_artist(artist)
+            ffmpeg.stdin.write(fig.canvas.buffer_rgba())
+        ffmpeg.stdin.close()
+        if ffmpeg.wait():
+            raise RuntimeError(f"ffmpeg failed writing {path}")
     else:
         path = f"{stem}.gif"
+        film = animation.FuncAnimation(fig, draw, frames=len(controlled), blit=False)
         film.save(path, writer=animation.PillowWriter(fps=args.fps))
     plt.close(fig)
     return path

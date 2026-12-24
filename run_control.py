@@ -182,6 +182,7 @@ if __name__ == "__main__":
         plot_loss_gradient_vs_horizon(
             state0=args.initial_condition or [0, 1, 1.05],
             max_horizon=args.loss_gradient_horizon,
+            save=args.save,
             integrator=integrator,
         )
     else:

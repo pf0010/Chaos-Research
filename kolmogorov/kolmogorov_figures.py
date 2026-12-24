@@ -24,6 +24,7 @@ csv from before there was a choice reads as D kept below D*.
 
 import csv
 import os
+import subprocess
 
 import matplotlib
 
@@ -335,12 +336,38 @@ def animate_run(flow, lane, values, uncontrolled_D, frames, uncontrolled_frames,
 
     os.makedirs(out_dir, exist_ok=True)
     stem = os.path.join(out_dir, _stem(values, name_keys))
-    film = animation.FuncAnimation(fig, draw, frames=count, interval=1000 / fps)
     if animation.writers.is_available("ffmpeg"):
         path = stem + ".mp4"
-        film.save(path, writer=animation.FFMpegWriter(fps=fps, codec="h264", extra_args=["-pix_fmt", "yuv420p"]))
+        # Blitted: the curves, legends and ticks are rendered once and kept, and a frame redraws only what
+        # moves, straight into ffmpeg. FuncAnimation.save redraws the whole figure for every frame, which
+        # was nearly all of a film's time.
+        moving = []
+        for im in image.values():
+            moving += [im, im.axes.title, *im.axes.spines.values()]
+        moving += [*dots, *cursors, title]
+        for artist in moving:
+            artist.set_animated(True)
+        fig.canvas.draw()
+        background = fig.canvas.copy_from_bbox(fig.bbox)
+        width, height = fig.canvas.get_width_height()
+        ffmpeg = subprocess.Popen(
+            [plt.rcParams["animation.ffmpeg_path"], "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba",
+             "-s", f"{width}x{height}", "-r", str(fps), "-i", "-",
+             # h264 wants even sides; this figure's are, and the pad keeps it so if its size ever changes
+             "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-vcodec", "h264", "-pix_fmt", "yuv420p", path],
+            stdin=subprocess.PIPE)
+        for i in range(count):
+            draw(i)
+            fig.canvas.restore_region(background)
+            for artist in moving:
+                fig.draw_artist(artist)
+            ffmpeg.stdin.write(fig.canvas.buffer_rgba())
+        ffmpeg.stdin.close()
+        if ffmpeg.wait():
+            raise RuntimeError(f"ffmpeg failed writing {path}")
     else:
         path = stem + ".gif"
+        film = animation.FuncAnimation(fig, draw, frames=count, interval=1000 / fps)
         film.save(path, writer=animation.PillowWriter(fps=fps))
     plt.close(fig)
     if verbose:
