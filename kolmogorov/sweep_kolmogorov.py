@@ -50,7 +50,9 @@ metrics; and an npz of D, a, the uncontrolled, throttle and flat D, the flat
 action ā, the laws and the training history.
 They are the sweep's own runs, not reruns, at each lane's longest duration (a
 shorter one is the start of it), and without vorticity snapshots, which the
-batch does not keep. -nl skips them.
+batch does not keep. They are drawn as the films are, by processes of their own
+(-j of them, or two beside films) while the next batch trains, so the GPU does
+not wait on matplotlib. -nl skips them.
 
 -anim adds a film of a lane beside its summary, as run_kolmogorov.py -anim
 draws one: the vorticity controlled and uncontrolled, over D(t) and the actions.
@@ -328,6 +330,81 @@ def save_lane_run(directory, name_keys, flow, cut, point, metrics, uncontrolled_
                    **({} if cache is None else {"cache": {**cache, "resumable": bool(state)}})}, f, indent=2)
 
 
+class FlowCard:
+    """What a lane's summary reads of its flow -- the step, the modes, its description -- and unlike the flow it pickles."""
+
+    def __init__(self, flow):
+        self.dt, self.modes, self.text = flow.dt, flow.modes, flow.describe()
+
+    def describe(self):
+        return self.text
+
+
+class Summaries:
+    """A sweep's lane summaries, drawn and saved by processes of their own.
+
+    A summary is a matplotlib figure and an npz, about half a second of one
+    core, and made in the sweep's own process between batches the GPU stood
+    idle through every one: minutes of a sweep of a few hundred lanes. Queued
+    here instead, a batch's summaries are made while the next batch trains.
+
+    The processes are spawned and kept off the GPU, for the reasons Films
+    gives. No more than `ahead` summaries wait with their arrays in memory:
+    past that the sweep waits for one, which only a sweep that trains nothing
+    (every lane read from an earlier one) comes to.
+
+    A lane is found by later sweeps through its json, which save_lane_run
+    writes last, so a summary still waiting is a lane not yet saved: `finish`
+    waits for them all, and main calls it whether or not the sweep got to its
+    end. One that fails is counted and reported, and costs the sweep only that
+    lane's files.
+    """
+
+    def __init__(self, jobs, directory, name_keys):
+        self.directory, self.name_keys = directory, name_keys
+        self.ahead = 64 * jobs
+        self.pending, self.saved, self.failed = set(), 0, []
+        self._platforms = os.environ.get("JAX_PLATFORMS")
+        os.environ["JAX_PLATFORMS"] = "cpu"
+        self.pool = concurrent.futures.ProcessPoolExecutor(jobs, mp_context=multiprocessing.get_context("spawn"))
+
+    def _collect(self, futures):
+        for future in futures:
+            try:
+                future.result()
+                self.saved += 1
+            except Exception as err:  # a summary that fails must not take the sweep with it
+                self.failed.append(repr(err))
+
+    def queue(self, flow, cut, *args, **kwargs):
+        """Queue save_lane_run(directory, name_keys, flow, cut, ...) with the arguments after `cut` as given."""
+        while len(self.pending) >= self.ahead:
+            done, self.pending = concurrent.futures.wait(self.pending, return_when=concurrent.futures.FIRST_COMPLETED)
+            self._collect(done)
+        # the states a film replays from are no part of a summary, and are most of what a filmed lane holds
+        cut = cut._replace(snaps=None, snap_windows=None)
+        self.pending.add(self.pool.submit(save_lane_run, self.directory, self.name_keys, FlowCard(flow), cut,
+                                          *args, **kwargs))
+        finished = {future for future in self.pending if future.done()}
+        self.pending -= finished
+        self._collect(finished)
+
+    def finish(self):
+        t0 = time.time()
+        waiting = len(self.pending)
+        self._collect(concurrent.futures.wait(self.pending).done)
+        self.pending = set()
+        self.pool.shutdown()
+        if self._platforms is None:
+            os.environ.pop("JAX_PLATFORMS", None)
+        else:
+            os.environ["JAX_PLATFORMS"] = self._platforms
+        print(f"{self.saved} lane summaries in {self.directory}"
+              + (f" (waited {time.time() - t0:.0f}s for the last {waiting})" if waiting else ""), flush=True)
+        if self.failed:
+            print(f"{len(self.failed)} lane summaries FAILED and were not saved; the first: {self.failed[0]}", flush=True)
+
+
 def longest(points):
     """Of a lane's points, the one its summary and its film are of: the others are its start."""
     return max(points, key=lambda p: p["duration"])
@@ -442,13 +519,16 @@ class Films:
             print(f"{len(self.failed)} film(s) FAILED to draw; the first: {self.failed[0]}", flush=True)
 
 
-def train_group(shape, lanes, args, lane_dir=None, name_keys=None, films=None, cache=None, stats=None):
+def train_group(shape, lanes, args, lane_dir=None, name_keys=None, films=None, cache=None, stats=None,
+                summaries=None):
     """Train one group, a batch of lanes at a time: yields each batch's csv rows as it finishes.
 
-    With `lane_dir`, every lane's summary is saved there too (save_lane_run);
-    with `films`, the lanes it wants are queued to be drawn. With `cache` (a
-    LaneCache), lanes an earlier sweep trained are read or carried on rather
-    than trained afresh; `stats` counts which.
+    With `lane_dir`, every lane's summary is saved there too (save_lane_run):
+    queued to `summaries` (a Summaries) when there is one, so the next batch
+    need not wait for them, and otherwise made here before the batch's rows
+    are yielded. With `films`, the lanes it wants are queued to be drawn. With
+    `cache` (a LaneCache), lanes an earlier sweep trained are read or carried
+    on rather than trained afresh; `stats` counts which.
     """
     values = dict(zip(KSHAPING, shape))
     dtype = jnp.float64 if args.fp64 else jnp.float32
@@ -567,9 +647,14 @@ def train_group(shape, lanes, args, lane_dir=None, name_keys=None, films=None, c
         if lane_dir and saved:
             t0 = time.time()
             for _, cut, point, m, lane_U, lane_T, amp, lane_Uq, lane_Tq, flat, entry, state in saved:
-                save_lane_run(lane_dir, name_keys, flow, cut, point, m, lane_U, lane_T, amp, lane_Uq, lane_Tq, flat,
-                              cache=entry, state=state)
-            print(f"  {len(saved)} lane summaries in {lane_dir} in {time.time() - t0:.0f}s", flush=True)
+                if summaries is None:
+                    save_lane_run(lane_dir, name_keys, flow, cut, point, m, lane_U, lane_T, amp, lane_Uq, lane_Tq,
+                                  flat, cache=entry, state=state)
+                else:
+                    summaries.queue(flow, cut, point, m, lane_U, lane_T, amp, lane_Uq, lane_Tq, flat,
+                                    cache=entry, state=state)
+            print(f"  {len(saved)} lane summaries " + (f"in {lane_dir}" if summaries is None else "queued")
+                  + f" in {time.time() - t0:.0f}s", flush=True)
         yield rows
         # once the rows are out and in the csv: queuing can wait on films still being drawn
         if filmed:
@@ -645,7 +730,8 @@ def main(argv=None):
                         help="steps between a film's frames; must divide the stride (default: %(default)s)")
     parser.add_argument("-fps", "--fps", type=int, default=30, help="a film's frames a second (default: %(default)s)")
     parser.add_argument("-j", "--jobs", type=int, default=max(1, min(6, (os.cpu_count() or 2) - 2)),
-                        help="processes drawing films (default: %(default)s)")
+                        help="processes drawing films, and as many drawing lane summaries, or two of those "
+                             "beside films (default: %(default)s)")
     parser.add_argument("-sc", "--replot", metavar="CSV", help="replot a finished sweep's csv and exit")
     parser.add_argument("--fp64", action="store_true", help="train in float64 (default: float32)")
     parser.add_argument("--no-cache", "--no_cache", dest="no_cache", action="store_true",
@@ -728,13 +814,24 @@ def main(argv=None):
     if cache is not None:
         print(f"{len(cache)} lane(s) saved by earlier sweeps to reuse from")
     stats = {"fresh": 0, "resumed": 0, "cached": 0}
-    for g, (shape, lanes) in enumerate(groups.items(), start=1):
-        for batch_rows in train_group(shape, lanes, args, lane_dir, name_keys, films, cache, stats):
-            rows.extend(batch_rows)
-            # after every batch, so a long sweep that dies keeps what it finished
-            write_csv(path, rows)
-            print(f"  {len(rows)}/{len(grid)} rows in {path} at {time.time() - t0:.0f}s", flush=True)
-        print(f"group {g}/{len(groups)} done at {time.time() - t0:.0f}s", flush=True)
+    # the lane summaries are drawn off this process; beside films they keep to two processes, a
+    # summary being half a second and a film most of a minute
+    summaries = None
+    if lane_dir:
+        summaries = Summaries(max(1, args.jobs if films is None else min(args.jobs, 2)), lane_dir, name_keys)
+    try:
+        for g, (shape, lanes) in enumerate(groups.items(), start=1):
+            for batch_rows in train_group(shape, lanes, args, lane_dir, name_keys, films, cache, stats, summaries):
+                rows.extend(batch_rows)
+                # after every batch, so a long sweep that dies keeps what it finished
+                write_csv(path, rows)
+                print(f"  {len(rows)}/{len(grid)} rows in {path} at {time.time() - t0:.0f}s", flush=True)
+            print(f"group {g}/{len(groups)} done at {time.time() - t0:.0f}s", flush=True)
+    finally:
+        # also when the sweep dies: the lanes it did train are worth their files, which is what a later
+        # sweep reuses them from
+        if summaries:
+            summaries.finish()
     if films:
         films.finish()
     runtime = time.time() - t0
