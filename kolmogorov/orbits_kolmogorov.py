@@ -30,6 +30,13 @@ then the leading eigenvalues of the monodromy τ_s DΦ_T, by ARPACK on the same
 jvp; two are 1 (time and x translation), the rest that are over 1 in modulus
 are the orbit's unstable directions.
 
+Many seeds are searched at once (newton_many): each has its own Newton
+iteration, and the flow evaluations they are all waiting for go to the GPU as
+one call, which costs 64 seeds about what 7 cost one after another. The first
+pass takes steps of --coarse_dt with a loose GMRES, to a residual of 1e-4;
+what it lands on is held against the orbits known and against each other, and
+only what is new is converged, at --dt and to 1e-10.
+
 Each orbit is saved to plots/kolmogorov/orbits/orbit_NNN.npz: ω̂₀ (complex128),
 T, s, N, the residual, the multipliers, D along one period, and ω̂ every
 SNAP_EVERY steps along it (the templates the distance is measured against).
@@ -76,6 +83,10 @@ SHIFT_GRID = 32
 DIST_KEEP = 256  # templates refined and measured in full, of all that the shift grid ranks; 0 for every one
 NEWTON_SHIFT = 3  # Newton steps on each template's shift after the grid search
 TOL = 1e-10
+COARSE_DT = 0.04  # the first pass over the seeds: its time step, GMRES tolerance and the residual it stops at
+COARSE_GMRES = 0.1
+COARSE_TOL = 1e-4
+WAVE_DEFECT = 1e-2  # a state this close to only drifting along x is taken for a travelling wave in that pass
 STALL = 5  # Newton steps: a residual that falls by under 1% over this many is going nowhere
 
 
@@ -123,6 +134,17 @@ class Packing:
 # -- the relative-periodic-orbit problem ---------------------------------------
 
 
+def directions_of(flow, P):
+    """x -> (F(ω), ∂_x ω), packed: the two directions a correction may not move in."""
+
+    @jax.jit
+    def directions(x):
+        w = P.unpack(x)
+        return P.pack(flow.rhs(w)), P.pack(-1j * flow.nx * w)
+
+    return directions
+
+
 class OrbitProblem:
     """τ_s Φ_T(ω₀) − ω₀ = 0 for (ω₀, T, s), Φ_T being `steps` steps of dt = T/steps."""
 
@@ -148,40 +170,52 @@ class OrbitProblem:
         def monodromy(x, T, s, dx):
             return jax.jvp(lambda y: flow_map(y, T, s), (x,), (dx,))[1]
 
-        @jax.jit
-        def directions(x):
-            w = self.P.unpack(x)
-            return self.P.pack(flow.rhs(w)), self.P.pack(-1j * flow.nx * w)
-
-        self._jvp, self.monodromy, self.directions = jvp, monodromy, directions
-
-    def aug_matvec(self, x, T, s, F, t, cT=1.0, cs=1.0):
-        """The bordered Jacobian: [J, ∂_T R, ∂_s R; F^T, 0, 0; t^T, 0, 0], on T·cT and s·cs.
-
-        The scales make a unit of T and of s worth as much in the step's norm as a
-        unit of ω̂, so one trust radius bounds all three sensibly.
-        """
-
-        def mv(v):
-            dx, dT, ds = v[: self.n], v[self.n] / cT, v[self.n + 1] / cs
-            top = np.asarray(self._jvp(x, T, s, jnp.asarray(dx), jnp.asarray(dT), jnp.asarray(ds)))
-            return np.concatenate([top, [F @ dx, t @ dx]])
-
-        return mv
+        self._jvp, self.monodromy, self.directions = jvp, monodromy, directions_of(flow, self.P)
 
     def norm(self, x, T, s):
         return float(jnp.linalg.norm(self.residual(x, T, s)) / jnp.linalg.norm(x))
 
 
+class OrbitBatch:
+    """OrbitProblem's residual and jvp for many (ω₀, T, s) in one call, each with its own number of steps, up to `length`."""
+
+    def __init__(self, flow, length, P):
+        def residual(x, T, s, steps):
+            dt = T / steps
+
+            def body(w, i):
+                return jnp.where(i < steps, flow.step_dt(w, dt), w), None
+
+            w = jax.lax.scan(body, P.unpack(x), jnp.arange(length))[0]
+            return P.pack(flow.shift_x(w, s)) - x
+
+        def both(x, T, s, steps, dx, dT, ds):
+            return jax.jvp(lambda x, T, s: residual(x, T, s, steps), (x, T, s), (dx, dT, ds))
+
+        self._both = jax.jit(jax.vmap(both))
+
+    def answer(self, requests, steps):
+        """What each of newton_lane's requests asks for. Padded to a power of two, so few sizes are compiled."""
+        width = 1 << (len(requests) - 1).bit_length()
+        full = [r if len(r) == 6 else (*r, np.zeros_like(r[0]), 0.0, 0.0) for r in requests]
+        full += [full[0]] * (width - len(full))
+        steps = list(steps) + [steps[0]] * (width - len(requests))
+        x, T, s, dx, dT, ds = (np.stack([np.asarray(r[j], np.float64) for r in full]) for j in range(6))
+        value, tangent = (np.asarray(v) for v in self._both(x, T, s, np.asarray(steps), dx, dT, ds))
+        return [value[i] if len(r) == 3 else tangent[i] for i, r in enumerate(requests)]
+
+
 def arnoldi(mv, b, kmax, tol):
-    """GMRES's Arnoldi process: V (n, k+1), H (k+1, k) with A V_k = V_{k+1} H, stopped at relative residual tol."""
+    """GMRES's Arnoldi process: V (n, k+1), H (k+1, k) with A V_k = V_{k+1} H, stopped at relative residual tol.
+
+    A generator, as `mv` is: see newton_lane."""
     beta = np.linalg.norm(b)
     V = np.zeros((len(b), kmax + 1))
     H = np.zeros((kmax + 1, kmax))
     V[:, 0] = b / beta
     k = 0
     for k in range(1, kmax + 1):
-        w = mv(V[:, k - 1])
+        w = yield from mv(V[:, k - 1])
         for _ in range(2):  # twice: classical Gram-Schmidt re-orthogonalised
             h = V[:, :k].T @ w
             w -= V[:, :k] @ h
@@ -223,16 +257,22 @@ def hookstep(H, beta, delta):
     return y, float(np.linalg.norm(e1 - H @ y))
 
 
-def newton(problem, w0, T, s, iters=40, kmax=120, gmres_tol=1e-3, tol=TOL, verbose=True):
-    """Newton-Krylov-hookstep from (ω̂₀, T, s); returns (ω̂₀, T, s, relative residual, history)."""
-    P = problem.P
-    x = P.pack(jnp.asarray(w0, P.cdtype))
+def newton_lane(P, directions, w0, T, s, iters=40, kmax=120, gmres_tol=1e-3, tol=TOL, verbose=False):
+    """Newton-Krylov-hookstep from (ω̂₀, T, s), as a generator that leaves the flow to its caller.
+
+    It yields (x, T, s) for the residual there, or (x, T, s, δx, δT, δs) for the
+    residual's derivative along that, is sent the answer, and returns (ω̂₀, T, s,
+    relative residual, history). So one search or many run the same iteration.
+    """
+    x = np.asarray(P.pack(jnp.asarray(w0, P.cdtype)))
+    n = len(x)
     T, s = float(T), float(s)
     T_min = 0.5 * T  # the flow map at T -> 0 is the identity: a trivial "orbit" Newton must not slide into
-    r = np.asarray(problem.residual(x, T, s))
-    xnorm = float(jnp.linalg.norm(x))
+    r = yield (x, T, s)
+    xnorm = float(np.linalg.norm(x))
     rel = np.linalg.norm(r) / xnorm
-    # a step of 0.1·‖x‖ moves T by a tenth of the seed's and s by a tenth of the domain
+    # a step of 0.1·‖x‖ moves T by a tenth of the seed's and s by a tenth of the domain: the scales make a
+    # unit of T and of s worth as much in the step's norm as a unit of ω̂, so one trust radius bounds all three
     cT, cs = xnorm / T, xnorm / (2 * np.pi)
     delta = 0.1 * xnorm  # trust radius on the step's scaled (x, T, s) norm
     history = [rel]
@@ -241,20 +281,24 @@ def newton(problem, w0, T, s, iters=40, kmax=120, gmres_tol=1e-3, tol=TOL, verbo
     for it in range(1, iters + 1):
         if rel < tol:
             break
-        F, t = (np.asarray(v) for v in problem.directions(x))
-        mv = problem.aug_matvec(x, T, s, F, t, cT, cs)
-        b = -np.concatenate([r, [0.0, 0.0]])
-        V, H, beta = arnoldi(mv, b, kmax, gmres_tol)
+        F, t = (np.asarray(v) for v in directions(x))
+
+        def mv(v):  # the bordered Jacobian [J, ∂_T R, ∂_s R; F^T, 0, 0; t^T, 0, 0], on T·cT and s·cs
+            dx = v[:n]
+            top = yield (x, T, s, dx, v[n] / cT, v[n + 1] / cs)
+            return np.concatenate([top, [F @ dx, t @ dx]])
+
+        V, H, beta = yield from arnoldi(mv, -np.concatenate([r, [0.0, 0.0]]), kmax, gmres_tol)
         accepted = False
         for _ in range(12):
             y, model = hookstep(H, beta, delta)
             step = V[:, : H.shape[1]] @ y
-            xn = x + jnp.asarray(step[: problem.n])
+            xn = x + step[:n]
             Tn, sn = T + float(step[-2]) / cT, s + float(step[-1]) / cs
             if Tn < T_min:
                 delta *= 0.25
                 continue
-            rn = np.asarray(problem.residual(xn, Tn, sn))
+            rn = yield (xn, Tn, sn)
             if not np.all(np.isfinite(rn)):
                 delta *= 0.25
                 continue
@@ -272,7 +316,7 @@ def newton(problem, w0, T, s, iters=40, kmax=120, gmres_tol=1e-3, tol=TOL, verbo
             x, T, s, r = xn, Tn, sn, rn
             accepted = True
             break
-        rel = np.linalg.norm(r) / float(jnp.linalg.norm(x))
+        rel = np.linalg.norm(r) / float(np.linalg.norm(x))
         history.append(rel)
         if verbose:
             print(f"    newton {it}: residual {rel:.3e}  T {T:.4f}  s {s:+.4f}  krylov {H.shape[1]}  "
@@ -285,7 +329,63 @@ def newton(problem, w0, T, s, iters=40, kmax=120, gmres_tol=1e-3, tol=TOL, verbo
             if verbose:
                 print(f"    stalled: the residual fell by under 1% in {STALL} steps", flush=True)
             break
-    return P.unpack(x), T, s, float(rel), history
+    return P.unpack(jnp.asarray(x)), T, s, float(rel), history
+
+
+def newton(problem, w0, T, s, verbose=True, **options):
+    """newton_lane on one problem: (ω̂₀, T, s, relative residual, history)."""
+    lane = newton_lane(problem.P, problem.directions, w0, T, s, verbose=verbose, **options)
+    answer = None
+    while True:
+        try:
+            request = lane.send(answer)
+        except StopIteration as done:
+            return done.value
+        answer = np.asarray((problem.residual if len(request) == 3 else problem._jvp)(*request))
+
+
+def newton_many(flow, tries, batch=64, report=None, **options):
+    """newton_lane from every (ω̂₀, T, s, steps) of `tries`, up to `batch` at once: newton's result for each, in order.
+
+    Every lane of a call takes as long as its longest, so tries go in groups
+    whose numbers of steps are within half of each other; a lane that finishes
+    makes room for the group's next. One that breaks down (a flow that blew up
+    inside a Krylov basis) is None, and stops no other. `report(i, result)` is
+    called as each finishes.
+    """
+    P = Packing(flow)
+    directions = directions_of(flow, P)
+    results = [None] * len(tries)
+    waiting = sorted(range(len(tries)), key=lambda i: tries[i][3], reverse=True)
+    while waiting:
+        length = tries[waiting[0]][3]
+        group = [i for i in waiting if 1.5 * tries[i][3] >= length]
+        waiting = waiting[len(group):]
+        problem = OrbitBatch(flow, length, P)
+        lanes, requests = {}, {}
+
+        def advance(i, answer):
+            try:
+                requests[i] = lanes[i].send(answer)
+                return
+            except StopIteration as done:
+                results[i] = done.value
+            except np.linalg.LinAlgError:
+                pass
+            del lanes[i]
+            requests.pop(i, None)
+            if report:
+                report(i, results[i])
+
+        while group or lanes:
+            while group and len(lanes) < batch:
+                i = group.pop(0)
+                lanes[i] = newton_lane(P, directions, *tries[i][:3], **options)
+                advance(i, None)
+            now = list(requests)
+            for i, answer in zip(now, problem.answer([requests[i] for i in now], [tries[i][3] for i in now])):
+                advance(i, answer)
+    return results
 
 
 def floquet(problem, w0, T, s, k=12):
@@ -593,6 +693,32 @@ def same_orbit(a, b, flow64):
     return times if float(q) < max(1e-2, 2 * float(b["floor"])) else 0
 
 
+def wave_defect(flow, w):
+    """How far ω is from only drifting along x: min over c of ‖∂_t ω − c ∂_x ω‖ / ‖∂_t ω‖, 0 on a travelling wave."""
+    P = Packing(flow)
+    F, t = (np.asarray(v) for v in directions_of(flow, P)(P.pack(jnp.asarray(w, flow.cdtype))))
+    along = (F @ t) ** 2 / ((F @ F) * (t @ t))
+    return float(np.sqrt(max(0.0, 1.0 - along)))
+
+
+def same_wave(a, b, flow64):
+    """Whether `a`, converged only roughly, is on its way to the travelling wave `b`. same_orbit cannot say:
+    it knows a wave by its snapshots being one state to 1e-6, and a wave has no one period to compare."""
+    if max(wave_defect(flow64, o["omega0"]) for o in (a, b)) > WAVE_DEFECT:
+        return False
+    return float(OrbitDistance(flow64, b, keep=0)(jnp.asarray(a["omega0"], flow64.cdtype))) < 1e-2
+
+
+def as_orbit(flow, w, T, s, steps):
+    """(ω̂₀, T, s) with what a saved orbit is compared by: its snapshots, D, and the floor between snapshots."""
+    snaps, D = trace_orbit(flow, w, T, s, steps)
+    # the floor between templates: q at the midpoints of the saved snapshots (~0 for a travelling wave)
+    mids, _ = trace_orbit(flow, flow.step_dt(jnp.asarray(w), T / steps * SNAP_EVERY / 2), T, s, steps)
+    dist = OrbitDistance(flow, {"snaps": snaps}, keep=0)
+    floor = float(np.max(np.asarray(jax.jit(lambda X: jax.lax.map(dist, X, batch_size=8))(jnp.asarray(mids)))))
+    return {"omega0": np.asarray(w), "T": T, "shift": s, "snaps": snaps, "D": D, "floor": floor}
+
+
 def cmd_converge(args):
     with open(ORBITS_DIR / "seeds.json") as f:
         seeds = json.load(f)
@@ -604,44 +730,75 @@ def cmd_converge(args):
     for p in sorted(ORBITS_DIR.glob("orbit_*.npz")):
         o = load_orbit(p)
         known.append(o)
-    scans = {}
-    for k, sd in enumerate(seeds):
+    scans, tries = {}, []
+    for sd in seeds:
         if sd["start"] not in scans:
             with np.load(ORBITS_DIR / f"scan_start{sd['start']}.npz") as data:
                 scans[sd["start"]] = dict(zip(data["seed_index"].tolist(), data["seed_states"]))
-        w0 = scans[sd["start"]][sd["index"]]
-        steps = int(round(sd["T"] / flow.dt))
-        print(f"seed {k + args.skip}: r {sd['r']:.3f}, T {sd['T']:.2f} ({steps} steps), s {sd['shift']:+.3f}", flush=True)
-        problem = OrbitProblem(flow, steps)
+        tries.append((scans[sd["start"]][sd["index"]], sd["T"], sd["shift"]))
+    names = [f"seed {k + args.skip}" for k in range(len(seeds))]
+
+    def search(which, dt, tol, **options):
+        """Newton from tries[i] for i in `which`, each try replaced by where it got to: those that converged."""
         t0 = time.time()
-        w, T, s, rel, hist = newton(problem, w0, sd["T"], sd["shift"], iters=args.iters, kmax=args.kmax)
-        print(f"  {'converged' if rel < TOL else 'not converged'}: residual {rel:.2e}, T {T:.5f}, s {s:+.5f}, "
-              f"{time.time() - t0:.0f}s", flush=True)
-        if rel >= args.keep_tol:
-            continue
-        s = float(np.mod(s + np.pi, 2 * np.pi) - np.pi)
-        cand = {"omega0": np.asarray(w), "T": T, "shift": s}
+
+        def report(j, result):
+            i = which[j]
+            if result is None:
+                print(f"  {names[i]}: broke down", flush=True)
+                return
+            _, T, s, rel, hist = result
+            print(f"  {names[i]}: r {seeds[i]['r']:.3f}, T {seeds[i]['T']:.2f} -> {T:.5f}, s {s:+.5f}, residual {rel:.2e} "
+                  f"in {len(hist) - 1} steps{'' if rel < tol else ': not converged'}  [{time.time() - t0:.0f}s]", flush=True)
+
+        found = newton_many(flow, [(*tries[i], max(1, int(round(tries[i][1] / dt)))) for i in which], batch=args.batch,
+                            report=report, iters=args.iters, kmax=args.kmax, tol=tol, **options)
+        good = []
+        for i, result in zip(which, found):
+            if result is not None and result[3] < tol:
+                w, T, s, rel, hist = result
+                tries[i] = (np.asarray(w), T, float(np.mod(s + np.pi, 2 * np.pi) - np.pi))
+                residuals[i] = (rel, hist)
+                good.append(i)
+        return good
+
+    residuals = {}
+    which = list(range(len(seeds)))
+    if args.coarse_dt:
+        print(f"{len(which)} seeds at dt {args.coarse_dt:g}, to {COARSE_TOL:g}", flush=True)
+        landed = search(which, args.coarse_dt, COARSE_TOL, gmres_tol=COARSE_GMRES)
+        which, new = [], []
+        for i in landed:
+            cand = as_orbit(flow, *tries[i], int(round(tries[i][1] / flow.dt)))
+            twin = next((o for o in known + new if same_orbit(cand, o, flow) or same_wave(cand, o, flow)), None)
+            if twin is None:
+                cand["path"] = names[i]
+                new.append(cand)
+                which.append(i)
+            else:
+                print(f"  {names[i]}: the same orbit as {Path(twin['path']).name}", flush=True)
+        print(f"{len(landed)} of {len(seeds)} landed on an orbit, {len(which)} of them new", flush=True)
+    print(f"{len(which)} at dt {flow.dt:g}, to {args.keep_tol:g}", flush=True)
+    for i in search(which, flow.dt, args.keep_tol):
+        w, T, s = tries[i]
+        rel, hist = residuals[i]
+        steps = int(round(T / flow.dt))
+        cand = as_orbit(flow, w, T, s, steps)
+        snaps, D, floor = cand["snaps"], cand["D"], cand["floor"]
         dup = None
-        snaps, D = trace_orbit(flow, w, T, s, steps)
-        cand["snaps"] = snaps
-        # the floor between templates: q at the midpoints of the saved snapshots (~0 for a travelling wave)
-        mids, _ = trace_orbit(flow, flow.step_dt(jnp.asarray(w), T / steps * SNAP_EVERY / 2), T, s, steps)
-        dist = OrbitDistance(flow, {"snaps": snaps}, keep=0)
-        floor = float(np.max(np.asarray(jax.jit(lambda X: jax.lax.map(dist, X, batch_size=8))(jnp.asarray(mids)))))
-        cand["floor"] = floor
         for o in known:
             times = same_orbit(cand, o, flow)
             if times:
                 dup = o["path"]
                 break
         if dup:
-            print(f"  the same orbit as {dup}" + (f", {times} times round" if times > 1 else ""))
+            print(f"  {names[i]}: the same orbit as {Path(dup).name}" + (f", {times} times round" if times > 1 else ""))
             continue
         for o in known:  # and the other way about: a saved orbit that is this one traced more than once
             times = same_orbit(o, cand, flow)
             if times > 1:
                 print(f"  {Path(o['path']).name} is this orbit {times} times round: this one is the orbit")
-        mult = floquet(problem, w, T, s, k=args.floquet)
+        mult = floquet(OrbitProblem(flow, steps), w, T, s, k=args.floquet)
         unstable = count_unstable(mult, neutral=1 if orbit_kind(cand) == "TW" else 2)
         # a check at half the step: the same orbit, from the same start, with twice the steps
         half = OrbitProblem(flow, 2 * steps)
@@ -650,11 +807,11 @@ def cmd_converge(args):
         np.savez_compressed(path, omega0=np.asarray(w), T=T, shift=s, steps=steps, residual=rel,
                             multipliers=mult, unstable=unstable, D=D, snaps=snaps, snap_every=SNAP_EVERY,
                             re=flow.re, n=flow.n, dt=T / steps, T_half_dt=T2, shift_half_dt=s2,
-                            residual_half_dt=rel2, floor=floor, seed=json.dumps(sd), history=np.asarray(hist))
+                            residual_half_dt=rel2, floor=floor, seed=json.dumps(seeds[i]), history=np.asarray(hist))
         cand["path"] = str(path)
         known.append(cand)
         mods = ", ".join(f"{abs(m):.4g}" for m in mult[:6])
-        print(f"  saved {path.name}: T {T:.4f}, s {s:+.4f}, mean D {D[:-1].mean():.4f}, {unstable} unstable "
+        print(f"  {names[i]}: saved {path.name}: T {T:.4f}, s {s:+.4f}, mean D {D[:-1].mean():.4f}, {unstable} unstable "
               f"(|Λ| {mods}), dt/2 gives T {T2:.5f} (residual {rel2:.1e}), template floor {floor:.1e}", flush=True)
     write_list()
 
@@ -1245,6 +1402,9 @@ def main(argv=None):
             p.add_argument("--kmax", type=int, default=120, help="Krylov dimension per Newton step")
             p.add_argument("--keep_tol", type=float, default=TOL, help="save orbits with residual under this")
             p.add_argument("--floquet", type=int, default=12)
+            p.add_argument("-B", "--batch", type=int, default=64, help="seeds searched at once")
+            p.add_argument("--coarse_dt", type=float, default=COARSE_DT,
+                           help="time step of the first pass over the seeds; 0 for none")
         if name == "reach":
             p.add_argument("-orb", "--orbit", required=True)
             p.add_argument("-k", type=int, default=8, help="adjoint eigenvalues to find")

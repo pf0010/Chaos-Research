@@ -10,7 +10,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from kolmogorov import Kolmogorov, load_starts
-from orbits_kolmogorov import ORBITS_DIR, OrbitDistance, OrbitProblem, Packing, load_orbit, newton, orbit_kind
+from orbits_kolmogorov import (ORBITS_DIR, OrbitBatch, OrbitDistance, OrbitProblem, Packing, load_orbit, newton,
+                               newton_many, orbit_kind, same_wave)
 
 F64 = jnp.float64
 
@@ -87,6 +88,50 @@ def test_the_newton_jacobian_matches_finite_differences():
     fd = (prob.residual(x + eps * dx, T + eps * dT, s + eps * ds)
           - prob.residual(x - eps * dx, T - eps * dT, s - eps * ds)) / (2 * eps)
     assert float(jnp.linalg.norm(jv - fd) / jnp.linalg.norm(jv)) < 1e-6
+
+
+def test_a_batch_of_problems_answers_as_each_alone():
+    # lanes of one call take different numbers of steps, and one asks for a residual while another wants a jvp
+    flow = _flow()
+    P, rng = Packing(flow), np.random.default_rng(0)
+    steps, requests = [40, 100, 73], []
+    for i, n in enumerate(steps):
+        x = np.asarray(P.pack(_state(flow, i)))
+        requests.append((x, 0.01 * n * (1 + 0.1 * i), 0.2 * i))
+        if i != 1:
+            requests[-1] += (rng.normal(size=x.shape), 0.3, -0.2)
+    together = OrbitBatch(flow, max(steps), P).answer(requests, steps)
+    for n, request, got in zip(steps, requests, together):
+        prob = OrbitProblem(flow, n)
+        alone = np.asarray((prob.residual if len(request) == 3 else prob._jvp)(*request))
+        assert np.linalg.norm(got - alone) < 1e-11 * np.linalg.norm(alone), n
+
+
+def test_many_searches_are_each_the_search_alone():
+    flow = _flow()
+    tries = [(_state(flow, i), T, 0.1, n) for i, T, n in ((0, 0.6, 60), (1, 1.0, 50), (2, 0.8, 80))]
+    options = dict(iters=2, kmax=12, gmres_tol=1e-1)
+    # two at once for three searches: the last waits for a place
+    for (w0, T, s, n), many in zip(tries, newton_many(flow, tries, batch=2, **options)):
+        w, T1, s1, rel, hist = newton(OrbitProblem(flow, n), w0, T, s, verbose=False, **options)
+        assert _rel(many[0], w) < 1e-8 and abs(many[1] - T1) < 1e-8 and abs(many[2] - s1) < 1e-8
+        assert len(many[4]) == len(hist) and abs(many[3] / rel - 1) < 1e-6
+
+
+def test_only_a_travelling_wave_is_taken_for_one():
+    # orbit_001 follows the wave around, 0.06 from it at the nearest: the coarse pass must not call it the wave
+    orbits = [load_orbit(p) for p in sorted(ORBITS_DIR.glob("orbit_*.npz"))]
+    waves = [o for o in orbits if orbit_kind(o) == "TW"]
+    if not waves:
+        print("  (skipped: no saved travelling wave)")
+        return
+    flow = _flow()
+    kick = flow.random_state(jax.random.PRNGKey(3), kmax=6, rms=1e-4 * float(jnp.sqrt(flow.mean_square(jnp.asarray(waves[0]["omega0"])))))
+    moved = flow.shift_x(jnp.asarray(waves[0]["omega0"]), 1.2) + kick
+    assert same_wave({"omega0": moved}, waves[0], flow)
+    for o in orbits:
+        if orbit_kind(o) != "TW":
+            assert not any(same_wave({"omega0": w}, waves[0], flow) for w in o["snaps"][:: max(1, len(o["snaps"]) // 6)]), o["path"]
 
 
 def _segment(flow, i=1, count=40, every=5):
