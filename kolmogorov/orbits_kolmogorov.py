@@ -532,13 +532,21 @@ def cmd_scan(args):
 
 
 def same_orbit(a, b, flow64):
-    """Whether two solutions are one: periods within 1e-3 (unless both are travelling waves, which
-    Newton finds at any T) and ω̂₀ of one within 1e-2 of the other's set."""
+    """How many times round `b` the solution `a` goes: 1 if they are one orbit, 2 if `a` is `b` traced
+    twice (Newton converges to that from a near-return at twice the period, and it is no new orbit), 0 if
+    `a` is not `b` at all. Their periods are within 1e-3 of a whole multiple (unless both are travelling
+    waves, which Newton finds at any T), and ω̂₀ of `a` is on `b`'s set."""
     both_tw = orbit_kind(a) == "TW" and orbit_kind(b) == "TW"
-    if not both_tw and abs(a["T"] - b["T"]) > 1e-3 * max(a["T"], b["T"]):
-        return False
+    times = 1
+    if not both_tw:
+        ratio = float(a["T"]) / float(b["T"])
+        times = int(round(ratio))
+        if times < 1 or abs(ratio - times) > 1e-3 * times:
+            return 0
     q = OrbitDistance(flow64, b)(jnp.asarray(a["omega0"], flow64.cdtype))
-    return float(q) < 1e-2  # the template spacing puts a floor of ~1e-3 under q, so this is loose enough
+    # a point of `b` between two of its templates is up to b's own floor from them (9e-3 for the first
+    # orbit found, not the 1e-3 a slow one has): on the set is within twice that
+    return times if float(q) < max(1e-2, 2 * float(b["floor"])) else 0
 
 
 def cmd_converge(args):
@@ -576,12 +584,17 @@ def cmd_converge(args):
         floor = float(np.max(np.asarray(jax.jit(lambda X: jax.lax.map(dist, X, batch_size=8))(jnp.asarray(mids)))))
         cand["floor"] = floor
         for o in known:
-            if same_orbit(cand, o, flow):
+            times = same_orbit(cand, o, flow)
+            if times:
                 dup = o["path"]
                 break
         if dup:
-            print(f"  the same orbit as {dup}")
+            print(f"  the same orbit as {dup}" + (f", {times} times round" if times > 1 else ""))
             continue
+        for o in known:  # and the other way about: a saved orbit that is this one traced more than once
+            times = same_orbit(o, cand, flow)
+            if times > 1:
+                print(f"  {Path(o['path']).name} is this orbit {times} times round: this one is the orbit")
         mult = floquet(problem, w, T, s, k=args.floquet)
         unstable = count_unstable(mult, neutral=1 if orbit_kind(cand) == "TW" else 2)
         # a check at half the step: the same orbit, from the same start, with twice the steps
