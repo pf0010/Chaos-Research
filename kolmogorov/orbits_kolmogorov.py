@@ -963,8 +963,8 @@ def film_lane(ctrl, run, i, start, orb, dist, Rq, args, stem):
     lim = float(np.quantile(np.abs(orbit_pics), 0.995))
     colours = dict(cmap="RdBu_r", vmin=-lim, vmax=lim)
 
-    fig = plt.figure(figsize=(13, 8.6), dpi=100, layout="constrained")
-    gs = fig.add_gridspec(3, 3, height_ratios=[2.2, 1, 0.8])
+    fig = plt.figure(figsize=(13, 10), dpi=100, layout="constrained")
+    gs = fig.add_gridspec(4, 3, height_ratios=[2.2, 1, 0.8, 0.8])
     images = []
     titles = ("controlled", "nearest point of the orbit", "no control")
     for col, (title, fields) in enumerate(zip(titles, (controlled, orbit_pics, free))):
@@ -995,8 +995,15 @@ def film_lane(ctrl, run, i, start, orb, dist, Rq, args, stem):
     aa.axhline(0, color="0.5", lw=0.5)
     aa.set_ylabel("action a_k")
     aa.legend(loc="upper right", fontsize=7, ncol=len(flow.modes))
-    aa.set_xlabel("time (Lyapunov times)")
     amark = aa.axvline(0, color="k", lw=0.8)
+    na = fig.add_subplot(gs[3, :], sharex=qa)
+    na.semilogy(t_on[:-1], a_norm, color="C3", lw=0.8)
+    na.set_ylabel("control size ‖a‖")
+    na.set_xlabel("time (Lyapunov times)")
+    na.grid(alpha=0.3)
+    nmark = na.axvline(0, color="k", lw=0.8)
+    for ax in (qa, aa):
+        ax.tick_params(labelbottom=False)
     header = fig.suptitle("")
     T_orb = float(orb["T"])
 
@@ -1006,23 +1013,25 @@ def film_lane(ctrl, run, i, start, orb, dist, Rq, args, stem):
         tk = k * every * dt / LYAPUNOV_TIME
         qmark.set_xdata([tk, tk])
         amark.set_xdata([tk, tk])
+        nmark.set_xdata([tk, tk])
         state = "control on" if tk <= t_on[-1] else "control off"
         header.set_text(f"{Path(orb['path']).stem} (period {T_orb / LYAPUNOV_TIME:.2f} T_L, "
                         f"shift {float(orb['shift']):+.3f}): t = {tk:5.2f} T_L, {state};  "
                         f"q = {q_all[min(k * every, len(q_all) - 1)]:.4f};  orbit phase {phase[k] / T_orb:4.2f} of a period")
-        return images + [qmark, amark, header]
+        return images + [qmark, amark, nmark, header]
 
     if animation.writers.is_available("ffmpeg"):
         path = f"{stem}.mp4"
         # Blitted: the curves, legends and ticks are rendered once and kept, and a frame redraws only the
-        # pictures, the two cursors and the heading, with what lies over them, straight into ffmpeg.
+        # pictures, the three cursors and the heading, with what lies over them, straight into ffmpeg.
         # FuncAnimation.save lays out and renders the whole figure twice a frame, nearly all of a film's time.
         draw(0)  # the heading has its text when the figure is laid out
         moving = []
         for im in images:
             moving += [im, *im.axes.spines.values()]
         moving += [qmark, *qa.texts, *qa.spines.values(), qa.get_legend(),
-                   amark, *aa.spines.values(), aa.get_legend(), header]
+                   amark, *aa.spines.values(), aa.get_legend(),
+                   nmark, *na.spines.values(), header]
         for artist in moving:
             artist.set_animated(True)
         for _ in range(3):  # constrained layout settles over a couple of draws
