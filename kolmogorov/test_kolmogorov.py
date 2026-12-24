@@ -12,6 +12,7 @@ Comparisons that must be exact run in float64.
 """
 
 import os
+import sys
 
 import jax
 import jax.numpy as jnp
@@ -780,6 +781,37 @@ def test_a_saved_lane_is_found_read_and_carried_on():
         from kolmogorov_training import resume_point
         on = _run(c, starts, params, 2 * TINY, resume=[resume_point(_load_lane(entry, c, flow))])
         assert _close(on.D, full.D, 1e-10) and _close(on.W, full.W, 1e-10)
+
+
+def test_a_lane_key_follows_the_code_and_the_data_under_it():
+    """A saved lane is found again only while its start, its observation scaling and HydroGym's solver are the same."""
+    import sweep_kolmogorov
+    from kolmogorov_training import kdefaults
+    from sweep_kolmogorov import code_fingerprint, lane_data, lane_key
+
+    flow, c, _, _ = _setup(batch=1)
+    saved = load_starts()
+    raw = saved["omega_hat"]
+    point = dict(kdefaults(), seed=0)
+
+    here = lane_data(raw[0], c)
+    assert here == lane_data(raw[0].copy(), c) and here != lane_data(raw[1], c)
+    # the same state read through another scaling is another lane
+    rescaled = Controller(flow, window=TINY, stride=5, iters=2, chunk=10,
+                          obs_stats=dict(saved, obs_speed_std=saved["obs_speed_std"] * 1.01))
+    assert lane_data(raw[0], rescaled) != here
+    assert lane_key(point, True, 10, "code", here) != lane_key(point, True, 10, "code", lane_data(raw[1], c))
+    assert lane_key(point, True, 10, "code", here) == lane_key(dict(point, duration=9.0), True, 10, "code", here)
+
+    # HydroGym's solver is in the fingerprint with the two files here, and the manifest says which HydroGym
+    assert all(name in sys.modules for name in sweep_kolmogorov.HYDROGYM_MODULES[:2])
+    whole, kept = code_fingerprint(), sweep_kolmogorov.HYDROGYM_MODULES
+    sweep_kolmogorov.HYDROGYM_MODULES = ()
+    try:
+        assert code_fingerprint() != whole
+    finally:
+        sweep_kolmogorov.HYDROGYM_MODULES = kept
+    assert set(sweep_kolmogorov.hydrogym_version()) == {"path", "version", "git_sha", "modified"}
 
 
 def test_a_replayed_history_is_the_run_open_loop():

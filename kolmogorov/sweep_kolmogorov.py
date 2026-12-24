@@ -68,8 +68,10 @@ The csv is rewritten after every batch, so a long sweep that dies keeps what it
 finished.
 
 Lanes are reused between sweeps. A lane is the same lane when every run
-parameter but the duration is the same, and the float precision, the chunking
-and the training code (kolmogorov.py and kolmogorov_training.py, byte for byte)
+parameter but the duration is the same, and the float precision, the chunking,
+the code its numbers come from (kolmogorov.py, kolmogorov_training.py and the
+files of HydroGym's solver they call, byte for byte) and the data under it (the
+saved state it starts from and the statistics its observation is scaled by)
 are too. Every earlier sweep's lane_runs/ is looked through when a sweep starts.
 A lane that some sweep already trained at least as far is read from its files,
 not trained. One trained less far, to a whole number of strides, carries on
@@ -94,6 +96,8 @@ import multiprocessing
 import types
 import json
 import os
+import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 
@@ -143,21 +147,64 @@ from sweep import claim_sweep_dir, git_sha
 # -- reusing lanes between sweeps ------------------------------------------------
 
 
+# HydroGym's files that a step of the flow runs through. Its clone is outside this repository, so nothing
+# here changes when it does: a pull there can move the numerics under every saved lane (its head now fixes,
+# behind flags, the three defects kolmogorov.py works around)
+HYDROGYM_MODULES = ("hydrogym.jax.envs.kolmogorov", "hydrogym.jax.solvers.base", "hydrogym.jax.equation",
+                    "hydrogym.jax.utils.utils")
+
+
 def code_fingerprint():
-    """Of the code a lane's numbers come from: the adapter and the trainer, byte for byte."""
+    """Of the code a lane's numbers come from, byte for byte: the adapter, the trainer, and HydroGym's solver."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    paths = [os.path.join(here, name) for name in ("kolmogorov.py", "kolmogorov_training.py")]
+    # as imported: kolmogorov.py has loaded every one this HydroGym has
+    paths += [sys.modules[name].__file__ for name in HYDROGYM_MODULES if name in sys.modules]
     h = hashlib.sha256()
-    for name in ("kolmogorov.py", "kolmogorov_training.py"):
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), "rb") as f:
+    for path in paths:
+        with open(path, "rb") as f:
             h.update(f.read())
     return h.hexdigest()[:16]
 
 
-def lane_key(point, fp64, chunk, fingerprint):
-    """What makes two lanes the same lane: every parameter but the duration, the precision, the chunks, the code."""
+def lane_data(start, controller):
+    """Of the data a lane's numbers come from: the state it starts in, and what its observation is scaled by.
+
+    Both are read from the starts files, which kolmogorov_measure.py writes afresh: after `starts` or
+    `preburst` a seed is another state, and after `stats` the same law reads another observation, with
+    every parameter of the lane as it was. `start` is the saved ω̂ as the file has it.
+    """
+    h = hashlib.sha256()
+    for array in (start, controller.obs_mean, controller.obs_std):
+        h.update(np.ascontiguousarray(np.asarray(array)).tobytes())
+    return h.hexdigest()[:16]
+
+
+def hydrogym_version():
+    """Which HydroGym a sweep ran on, for its manifest: the clone's commit and whether it had local changes."""
+    import hydrogym
+
+    where = os.path.dirname(os.path.abspath(hydrogym.__file__))
+
+    def git(*command):
+        try:
+            return subprocess.run(["git", *command], cwd=where, capture_output=True, text=True,
+                                  check=True).stdout.strip()
+        except (subprocess.CalledProcessError, OSError):
+            return None
+
+    changes = git("status", "--porcelain", "--untracked-files=no")
+    return {"path": where, "version": getattr(hydrogym, "__version__", None), "git_sha": git("rev-parse", "HEAD"),
+            "modified": None if changes is None else bool(changes)}
+
+
+def lane_key(point, fp64, chunk, fingerprint, data=""):
+    """What makes two lanes the same lane: every parameter but the duration, the precision, the chunks, the
+    code (code_fingerprint) and the data (lane_data)."""
     values = {p.name: (list(point[p.name]) if isinstance(point[p.name], tuple) else point[p.name])
               for p in KPARAMS if p.name != "duration"}
-    text = json.dumps({"values": values, "fp64": bool(fp64), "chunk": int(chunk), "code": fingerprint},
-                      sort_keys=True)
+    text = json.dumps({"values": values, "fp64": bool(fp64), "chunk": int(chunk), "code": fingerprint,
+                       "data": data}, sort_keys=True)
     return hashlib.sha256(text.encode()).hexdigest()[:24]
 
 
@@ -431,7 +478,8 @@ def train_group(shape, lanes, args, lane_dir=None, name_keys=None, films=None, c
         filmed = films is not None and any(films.wants(longest(lanes[k])) for k in keys[lo : lo + args.batch])
         need = duration_steps(farthest, ctrl.window, ctrl.seg)
         fingerprint = code_fingerprint()
-        lane_keys = [lane_key(longest(lanes[keys[lo + i]]), args.fp64, args.chunk, fingerprint) for i in range(len(chunk))]
+        lane_keys = [lane_key(longest(lanes[keys[lo + i]]), args.fp64, args.chunk, fingerprint,
+                              lane_data(starts["omega_hat"][seeds[i]], ctrl)) for i in range(len(chunk))]
         from_cache, resumes = {}, [None] * len(chunk)
         for i in range(len(chunk)):
             if cache is None or (films is not None and films.wants(longest(lanes[keys[lo + i]]))):
@@ -706,6 +754,9 @@ def main(argv=None):
             "runtime_s": runtime,
             "lanes_reused": stats,
             "git_sha": git_sha(),
+            # the solver is HydroGym's, from a clone that is not this repository's to pin
+            "hydrogym": hydrogym_version(),
+            "code_fingerprint": code_fingerprint(),
             "finished": datetime.now(timezone.utc).isoformat(),
         }, f, indent=2)
     print(f"wrote {path} ({len(rows)} rows) in {runtime:.0f}s")
