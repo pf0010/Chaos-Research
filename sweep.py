@@ -179,9 +179,14 @@ def plot_csv(path, save):
 
     # an ensemble with the lookahead and duration held fixed has no x axis for
     # these two, and the per-start bars above are already its figure
-    if not by_start or any(name in varying for name in X_KEYS):
+    if any(name in varying for name in X_KEYS):
         plot_success(path, save=save)
         plot_action(path, save=save)
+    elif not by_start:
+        # nor has a sweep of anything else, and it has no starts to draw bars for: say so, rather than
+        # let plot_success exit with an error at the end of a sweep that ran and wrote everything
+        print(f"no figures: {path} varies neither {' nor '.join(X_KEYS)}, which they are drawn against, "
+              f"nor {' nor '.join(ENSEMBLE_KEYS)}, which the others are drawn by")
 
 
 def git_sha():
