@@ -169,16 +169,46 @@ def code_fingerprint():
     return h.hexdigest()[:16]
 
 
-def lane_data(start, controller):
-    """Of the data a lane's numbers come from: the state it starts in, and what its observation is scaled by.
+_ORBIT_DATA = {}
 
-    Both are read from the starts files, which kolmogorov_measure.py writes afresh: after `starts` or
-    `preburst` a seed is another state, and after `stats` the same law reads another observation, with
+
+def orbit_data(orbit):
+    """Of the orbit a -q orbit lane is measured from: its snapshots, which are the measure's templates,
+    and the code that makes a distance of them.
+
+    A lane names its orbit by number, and a number is whichever orbit file holds it now: converge gives
+    the next free one, so an orbit deleted and another found has the first one's number. And the distance
+    is orbits_kolmogorov.py's, which code_fingerprint does not read (a lane of any other measure owes it
+    nothing).
+    """
+    import orbits_kolmogorov
+
+    named = not isinstance(orbit, dict)
+    if named and orbit in _ORBIT_DATA:
+        return _ORBIT_DATA[orbit]
+    orb = orbits_kolmogorov.load_orbit(orbit) if named else orbit
+    h = hashlib.sha256()
+    h.update(np.ascontiguousarray(np.asarray(orb["snaps"])).tobytes())
+    with open(orbits_kolmogorov.__file__, "rb") as f:
+        h.update(f.read())
+    if named:
+        _ORBIT_DATA[orbit] = h.digest()
+    return h.digest()
+
+
+def lane_data(start, controller):
+    """Of the data a lane's numbers come from: the state it starts in, what its observation is scaled by
+    and, if its measure is the distance from an orbit, the orbit (orbit_data).
+
+    The first two are read from the starts files, which kolmogorov_measure.py writes afresh: after `starts`
+    or `preburst` a seed is another state, and after `stats` the same law reads another observation, with
     every parameter of the lane as it was. `start` is the saved ω̂ as the file has it.
     """
     h = hashlib.sha256()
     for array in (start, controller.obs_mean, controller.obs_std):
         h.update(np.ascontiguousarray(np.asarray(array)).tobytes())
+    if controller.measure == "orbit":
+        h.update(orbit_data(controller.flow.orbit))
     return h.hexdigest()[:16]
 
 

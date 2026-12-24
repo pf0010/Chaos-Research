@@ -169,6 +169,27 @@ def test_the_fast_distance_is_the_exhaustive_one_near_the_orbit_in_float32():
     assert np.max(np.abs(q32 / q64 - 1)) < 1e-3, np.max(np.abs(q32 / q64 - 1))
 
 
+def test_a_lane_is_keyed_by_its_orbits_snapshots():
+    # sweep_kolmogorov.py reuses a saved lane by its key, and a lane names its orbit by number: the key
+    # holds what the number's file holds, so another orbit under the same number is another lane
+    from kolmogorov_training import Controller
+    from sweep_kolmogorov import lane_data
+
+    snaps = _segment(_flow())
+    start = load_starts()["omega_hat"][0]
+
+    def data(orbit, measure="orbit"):
+        flow = Kolmogorov(dtype=jnp.float32, orbit=orbit)
+        objective = "hold" if measure == "orbit" else "below"
+        return lane_data(start, Controller(flow, window=0.025, stride=5, iters=1, measure=measure, objective=objective))
+
+    here = data({"snaps": snaps})
+    assert here == data({"snaps": snaps.copy()})
+    assert here != data({"snaps": _segment(_flow(), i=2)})
+    # a lane of another measure does not read the orbit at all
+    assert data({"snaps": snaps}, "D") == data({"snaps": _segment(_flow(), i=2)}, "D") != here
+
+
 def test_newton_returns_to_a_saved_orbit():
     # a travelling wave has no one period for Newton to return to: an orbit proper
     orbits = [o for o in map(load_orbit, sorted(ORBITS_DIR.glob("orbit_*.npz"))) if orbit_kind(o) != "TW"]
