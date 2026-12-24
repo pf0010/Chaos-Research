@@ -1121,28 +1121,40 @@ def cmd_reach(args):
     B = np.stack([np.asarray(P.pack(flow.equation.control_basis[j])) for j in range(flow.num_modes)])
     Bn = np.linalg.norm(B, axis=1)
 
-    # ℓ(t) for t at `phases` points along the orbit: pull ℓ back over the steps from t to T
+    # ℓ(t) for t at `phases` points along the orbit. ℓ(t_k) = DΦ(t_k → t_k+1)ᵀ ℓ(t_k+1), so one pass back
+    # round the orbit, phase to phase, gives every phase, and every eigenvector rides in it at once: a
+    # period of steps in all. (Pulling each ℓ back from T to each t afresh was twelve periods an
+    # eigenvector, a conjugate pair counted twice, and a new trace of the flow for each of them.)
     phases = np.linspace(0, steps, args.phases, endpoint=False).astype(int)
+    gaps = np.diff(np.append(phases, steps))
     xs = [x0]
     stepper = jax.jit(lambda y, n: P.pack(flow.rollout_dt(P.unpack(y), n, dt)), static_argnums=1)
-    for a, b in zip(phases[:-1], phases[1:]):
-        xs.append(stepper(xs[-1], int(b - a)))
+    for n in gaps[:-1]:
+        xs.append(stepper(xs[-1], int(n)))
+
+    def pull_back(x, rows, n, closes):
+        """`rows` pulled back over the n steps from x; `closes` for the stretch that ends the period, which
+        the orbit's shift follows."""
+        _, back = jax.vjp(lambda y: segment(y, n) if closes else P.pack(flow.rollout_dt(P.unpack(y), n, dt)), x)
+        return jax.vmap(lambda row: back(row)[0])(rows)
+
+    pull_back = jax.jit(pull_back, static_argnums=(2, 3))
+    pulled = np.zeros((len(phases), 2 * len(unstable), P.size))  # real parts, then imaginary parts
+    if unstable:
+        ells = jnp.asarray(np.concatenate([vecs[:, unstable].real.T, vecs[:, unstable].imag.T]))
+        for k in range(len(phases) - 1, -1, -1):
+            ells = pull_back(xs[k], ells, int(gaps[k]), k == len(phases) - 1)
+            pulled[k] = np.asarray(ells)
     table = {}
-    for i in unstable:
+    for c, i in enumerate(unstable):
         ell = vecs[:, i]
-        rows, gains = [], []
-        for xk, k in zip(xs, phases):
-            _, back = jax.vjp(lambda y, n=int(steps - k): segment(y, n), xk)
-            parts = [np.asarray(back(jnp.asarray(part))[0]) for part in (ell.real, ell.imag)]
-            lt = parts[0] + 1j * parts[1]
-            proj = np.abs(B @ np.conj(lt)) / (np.linalg.norm(lt) * Bn)
-            rows.append(proj)
-            gains.append(np.abs(B @ np.conj(lt)) / np.linalg.norm(ell))
-        rows = np.array(rows)  # (phases, modes)
+        lt = pulled[:, c] + 1j * pulled[:, len(unstable) + c]  # ℓ(t), (phases, size)
+        reach = np.abs(lt.conj() @ B.T)  # |⟨ℓ(t), B_j⟩|, (phases, modes)
+        rows = reach / (np.linalg.norm(lt, axis=1)[:, None] * Bn)
         # what holding the flow at q = 0.01 would take: the unstable amplitude grows at σ = ln|Λ|/T and one
         # unit of mode j moves it at gain_j(t) per unit time (ℓ normalised at the period's end), so at the
         # best phase and mode a ≈ σ·c / gain with c = 0.01·(the orbit's rms ‖ω̂‖, packed)
-        gain = np.array(gains)
+        gain = reach / np.linalg.norm(ell)
         sigma = np.log(abs(vals[i])) / T
         w_rms = float(np.sqrt(np.mean([float(jnp.sum(P.pack(jnp.asarray(w, flow.cdtype)) ** 2)) for w in orb["snaps"]])))
         a_best = sigma * 0.01 * w_rms / gain.max()
