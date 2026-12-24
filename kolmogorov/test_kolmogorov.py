@@ -38,7 +38,10 @@ def test_shipped_matches_stock_rk4_cn():
     dt = 1e-3
     ours = Kolmogorov(re=40, dt=dt, shipped=True, dtype=F64)
 
-    flow = hg_kolmogorov.FlowConfig(Re=40, grid_size=(64, 64), k=FORCING_K)
+    # HydroGym after 1.0 fixes the three defects itself unless its flow config is told not to;
+    # up to 1.0 the config takes the flags and reads none of them
+    legacy = dict(legacy_grid_endpoint=True, legacy_dealiasing=True, legacy_control_scaling=True)
+    flow = hg_kolmogorov.FlowConfig(Re=40, grid_size=(64, 64), k=FORCING_K, **legacy)
     equation = hg_kolmogorov.PseudoSpectralNavierStokes2D(flow)
     stock = hg_base.RungeKuttaCrankNicolson(flow=flow, dt=dt, save_n=1, equation=equation)
     _, y = flow.load_mesh("")

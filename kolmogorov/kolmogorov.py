@@ -23,6 +23,12 @@ switch so that any one can be put back to see what it was doing:
 (test_kolmogorov.py checks it against stock `RK4_CN`). The clone at
 ~/repos/hydrogym is imported, never modified.
 
+"As shipped" is HydroGym up to 1.0. Later versions fix the same three defects
+themselves, each behind a `legacy_*` flag of the flow config, so the shipped
+form of each is written out here rather than left to whatever the clone's own
+method now does: a switch means the same thing whichever HydroGym is checked
+out, and the fixed numerics never depended on it.
+
 Conventions, all HydroGym's: axis 0 is x, axis 1 is y; the state is ω̂, the
 `rfftn` of the vorticity on an N×N grid over [0, 2π)²; Re = 1/ν with unit
 forcing amplitude, f = (sin 4y, 0). The control adds Σ a_j sin(k_j y) to f_x,
@@ -132,13 +138,12 @@ class _FlowConfig(hg_kolmogorov.FlowConfig):
         super().__init__(**config)
 
     def load_mesh(self, name):
-        if not self.fix_grid:
-            return super().load_mesh(name)
-
+        # the shipped grid includes the endpoint; HydroGym's own load_mesh did
+        # until 1.0 and has not since, so both grids are built here
         x0, xn, nx = self.domain_x[0], self.domain_x[1], self.grid_size[1]
         y0, yn, ny = self.domain_y[0], self.domain_y[1], self.grid_size[0]
-        x = jnp.linspace(x0, xn, nx, endpoint=False)
-        y = jnp.linspace(y0, yn, ny, endpoint=False)
+        x = jnp.linspace(x0, xn, nx, endpoint=not self.fix_grid)
+        y = jnp.linspace(y0, yn, ny, endpoint=not self.fix_grid)
 
         return jnp.meshgrid(x, y, indexing="ij")
 
@@ -182,12 +187,14 @@ class _Equation(hg_kolmogorov.PseudoSpectralNavierStokes2D):
         if control_field is None:
             return jnp.zeros_like(omega_hat)
 
-        if not self.fix_control:
-            return super().control_term(omega_hat, control_field)
-
         cfx, cfy = control_field
         cfx_hat = jnp.fft.rfftn(cfx)
         cfy_hat = jnp.fft.rfftn(cfy)
+
+        # as shipped, without the 2πi: HydroGym's own line until 1.0, written
+        # out because its control_term has had the factor since
+        if not self.fix_control:
+            return self.kx * cfy_hat - self.ky * cfx_hat
 
         # forcing_term's form: the curl of a velocity forcing, 2πi(k_x f̂_y − k_y f̂_x)
         return 2j * jnp.pi * (self.kx * cfy_hat - self.ky * cfx_hat)
