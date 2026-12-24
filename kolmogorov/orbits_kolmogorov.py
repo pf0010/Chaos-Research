@@ -42,9 +42,10 @@ x shifts is nearest:
     q(ω) = min over snapshots j, symmetries g, shifts s of ‖ω − τ_s g ω_j‖ / ω_rms
 
 over the modes |n_x|, n_y <= 10 (99.94% of the enstrophy), with ω_rms the
-orbit's own rms ‖ω‖. The shift is found on a grid of 32 and refined, for every
-template before any is chosen, by three Newton steps on the cross-correlation, and held fixed for the gradient (at
-the best shift the distance's derivative in s is zero, so nothing is lost).
+orbit's own rms ‖ω‖. The shift is found on a grid of 32 and refined by three
+Newton steps on the cross-correlation, for the 64 templates the grid ranks
+nearest, before any is chosen, and held fixed for the gradient (at the best
+shift the distance's derivative in s is zero, so nothing is lost).
 Snapshots are 0.05 time units apart, which leaves a floor of a few 1e-3
 between them: `floor` in the saved file is its largest value along the orbit.
 """
@@ -72,6 +73,7 @@ SEED_MAX_R = 0.3
 SNAP_EVERY = 5  # steps between saved templates along an orbit: 0.05 tu
 DIST_KMAX = 10
 SHIFT_GRID = 32
+DIST_KEEP = 64  # templates refined and measured in full, of all that the shift grid ranks; 0 for every one
 NEWTON_SHIFT = 3  # Newton steps on each template's shift after the grid search
 TOL = 1e-10
 
@@ -435,7 +437,7 @@ class OrbitDistance:
     Built for one flow (its dtype and grid); `__call__` takes one state.
     """
 
-    def __init__(self, flow, orbit, kmax=DIST_KMAX, grid=SHIFT_GRID, symmetries=True):
+    def __init__(self, flow, orbit, kmax=DIST_KMAX, grid=SHIFT_GRID, symmetries=True, keep=DIST_KEEP):
         orb = load_orbit(orbit) if not isinstance(orbit, dict) else orbit
         snaps = jnp.asarray(orb["snaps"], flow.cdtype)
         gs = range(flow.num_symmetries) if symmetries else [0]
@@ -458,6 +460,7 @@ class OrbitDistance:
         self.spacing = 2 * np.pi / grid
         self.E = jnp.exp(-1j * self.row_nx[:, None] * self.sgrid[None, :]).astype(flow.cdtype)
         self.count = int(copies.shape[0])
+        self.keep = min(int(keep), self.count) if keep else self.count
         self.tiny = float(jnp.finfo(rdt).tiny)
 
     def _corr(self, a):
@@ -468,18 +471,41 @@ class OrbitDistance:
     def best(self, omega_hat):
         """(q², g, s) at the nearest template and shift, without gradients.
 
-        Every template's shift is refined before any is chosen. Near the orbit
+        A template's shift is refined before any is chosen. Near the orbit
         q² is ~1e-4, and a shift off by δs costs ~⟨n_x²⟩·δs² ≈ 10·δs² in it, so a
         grid of 32 (δs up to 0.1) ranks the templates by its own error rather
         than by their distance: choosing first and refining after picked the
         wrong one, by up to 6× in q, on most states near the orbit.
+
+        But the grid is good enough to say which templates cannot be it. Every
+        template is ranked by ‖a‖² + ‖φ‖² − 2c with c the grid's best point
+        tightened by the parabola through it and its neighbours, and the `keep`
+        best are refined and measured; the rest never are. That is where the
+        time went: three exponentials a row of every template and a full
+        difference from every template, at every step of every lane, were some
+        twenty solver steps an evaluation for an orbit of 104 snapshots. With 64 kept
+        the answer is the same (the one every template gives, to rounding, on
+        each of 920 states an orbit; on a travelling wave, whose snapshots are
+        one state shifted, a far state in a thousand takes a symmetric copy
+        0.02% further) at a sixth of the time.
         """
         a = jax.lax.stop_gradient(omega_hat).reshape(-1)[self.idx]
         C = self._corr(a)
         nx = self.row_nx
+        templates = self.templates.reshape(-1, *self.box)
         coarse = jnp.real(C @ self.E)  # (G, grid)
-        s = self.sgrid[jnp.argmax(coarse, axis=1)]
-        for _ in range(NEWTON_SHIFT):  # Newton on c_g(s), every template
+        at = jnp.argmax(coarse, axis=1)
+        s = self.sgrid[at]
+        top = None
+        if self.keep < self.count:
+            grid = coarse.shape[1]
+            c0, cm, cp = (jnp.take_along_axis(coarse, ((at + j) % grid)[:, None], axis=1)[:, 0] for j in (0, -1, 1))
+            curve = cm - 2 * c0 + cp  # the parabola's vertex is 0.5·(cm − cp)/curve grid spacings from the point
+            peak = c0 - jnp.where(curve < 0, 0.125 * (cm - cp) ** 2 / jnp.where(curve < 0, curve, -1.0), 0.0)
+            rough = jnp.sum(self.wt * jnp.abs(a) ** 2) + self.tnorm2 - 2 * peak  # to rank by, never returned
+            _, top = jax.lax.top_k(-rough, self.keep)
+            C, s, templates = C[top], s[top], templates[top]
+        for _ in range(NEWTON_SHIFT):  # Newton on c_g(s), every template kept
             ph = jnp.exp(-1j * nx[None, :] * s[:, None])
             d1 = jnp.real(jnp.sum(-1j * nx * C * ph, axis=1))
             d2 = jnp.real(jnp.sum(-(nx**2) * C * ph, axis=1))
@@ -489,10 +515,10 @@ class OrbitDistance:
         # ‖a − τ_s φ_g‖² itself, not ‖a‖² + ‖φ‖² − 2c: near the orbit that is 1e-4 of each
         # term, and in float32 the difference of the terms is mostly rounding (q off by 3×)
         rows = jnp.exp(-1j * nx[None, :] * s[:, None])  # (G, rows)
-        diff = a.reshape(self.box)[None] - self.templates.reshape(-1, *self.box) * rows[:, :, None]
+        diff = a.reshape(self.box)[None] - templates * rows[:, :, None]
         d2 = jnp.sum(self.wt.reshape(self.box) * jnp.abs(diff) ** 2, axis=(1, 2))
         g = jnp.argmin(d2)
-        return d2[g] / self.ref2, g, s[g]
+        return d2[g] / self.ref2, g if top is None else top[g], s[g]
 
     def __call__(self, omega_hat):
         _, g, s = self.best(omega_hat)
@@ -543,7 +569,7 @@ def same_orbit(a, b, flow64):
         times = int(round(ratio))
         if times < 1 or abs(ratio - times) > 1e-3 * times:
             return 0
-    q = OrbitDistance(flow64, b)(jnp.asarray(a["omega0"], flow64.cdtype))
+    q = OrbitDistance(flow64, b, keep=0)(jnp.asarray(a["omega0"], flow64.cdtype))
     # a point of `b` between two of its templates is up to b's own floor from them (9e-3 for the first
     # orbit found, not the 1e-3 a slow one has): on the set is within twice that
     return times if float(q) < max(1e-2, 2 * float(b["floor"])) else 0
@@ -580,7 +606,7 @@ def cmd_converge(args):
         cand["snaps"] = snaps
         # the floor between templates: q at the midpoints of the saved snapshots (~0 for a travelling wave)
         mids, _ = trace_orbit(flow, flow.step_dt(jnp.asarray(w), T / steps * SNAP_EVERY / 2), T, s, steps)
-        dist = OrbitDistance(flow, {"snaps": snaps})
+        dist = OrbitDistance(flow, {"snaps": snaps}, keep=0)
         floor = float(np.max(np.asarray(jax.jit(lambda X: jax.lax.map(dist, X, batch_size=8))(jnp.asarray(mids)))))
         cand["floor"] = floor
         for o in known:

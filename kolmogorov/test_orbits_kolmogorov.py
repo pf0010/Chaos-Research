@@ -148,7 +148,7 @@ def test_the_fast_distance_is_the_exhaustive_one_near_the_orbit_in_float32():
         return
     orb = load_orbit(paths[0])
     flow = _flow()
-    exact = OrbitDistance(flow, orb, grid=1024)
+    exact = OrbitDistance(flow, orb, grid=1024, keep=0)
     rms = float(np.sqrt(exact.ref2))
     w = jnp.asarray(orb["snaps"][7]) + flow.random_state(jax.random.PRNGKey(2), kmax=6, rms=1e-2 * rms)
 
@@ -167,6 +167,28 @@ def test_the_fast_distance_is_the_exhaustive_one_near_the_orbit_in_float32():
     q32 = np.asarray(jax.jit(lambda X: jax.lax.map(fast, X, batch_size=16))(W.astype(f32.cdtype)))
     assert q64.min() < 0.02  # the check is about states near the orbit
     assert np.max(np.abs(q32 / q64 - 1)) < 1e-3, np.max(np.abs(q32 / q64 - 1))
+
+
+def test_the_shortlist_finds_what_every_template_finds():
+    # the distance refines the 64 templates its shift grid ranks nearest and never looks at the rest: near
+    # the templates the one that every template refined would have given is among them, and far from
+    # them, where q only has to say "far", a shortlist can miss by little and cannot come out nearer
+    flow = _flow()
+    snaps = _segment(flow)
+    every, kept = OrbitDistance(flow, {"snaps": snaps}, keep=0), OrbitDistance(flow, {"snaps": snaps})
+    assert every.keep == every.count == 16 * len(snaps) and kept.keep == 64
+    rng = np.random.default_rng(0)
+    far = [_state(flow, i) for i in range(2, 8)]
+    near = []
+    for k in range(24):
+        w = flow.shift_x(flow.symmetry(jnp.asarray(snaps[rng.integers(len(snaps))]), int(rng.integers(16))),
+                         float(rng.uniform(0, 2 * np.pi)))
+        near.append(w + 10 ** rng.uniform(-3, -1) * (far[k % len(far)] - w))
+    X = jnp.stack(near + far)
+    q_every = np.asarray(jax.jit(lambda X: jax.lax.map(every, X, batch_size=6))(X))
+    q_kept = np.asarray(jax.jit(lambda X: jax.lax.map(kept, X, batch_size=6))(X))
+    assert np.max(np.abs(q_kept[:24] / q_every[:24] - 1)) < 1e-9
+    assert np.all(q_kept >= q_every * (1 - 1e-12)) and np.max(q_kept / q_every - 1) < 1e-2
 
 
 def test_a_lane_is_keyed_by_its_orbits_snapshots():
