@@ -725,6 +725,35 @@ def test_baselines_carry_the_measure():
     assert up[-1, 0] > D[-1, 0] and np.array_equal(up, constant_throttle_D(f4, starts, [0.5], 10))
 
 
+def test_the_baselines_compile_once():
+    """A baseline's rollout is compiled for a flow, a length and a measure, and then kept."""
+    from kolmogorov import POINT, make_flow
+    from kolmogorov_training import _constant_run, _free_series_run, constant_action
+
+    # one flow for one configuration, however it is spelled; another for another
+    flow = make_flow("D", dt=0.02, modes=[4, 5], dtype=F64)
+    assert make_flow("D", modes=(4, 5), dtype=F64, dt=0.02) is flow
+    assert make_flow("D", dt=0.02, modes=(4,), dtype=F64) is not flow
+    assert make_flow("mix", dt=0.02, modes=(4, 5), dtype=F64) is not flow
+
+    c = Controller(flow, window=TINY, stride=5, iters=1, chunk=10)
+    starts = jnp.asarray(load_starts()["omega_hat"][:2])
+    actions = np.array([[0.02, -0.01], [-0.05, 0.0]])
+
+    kept = _constant_run.cache_info(), _free_series_run.cache_info()
+    first = constant_action(flow, starts, actions, 6), c.free_series(starts, 6)
+    again = constant_action(flow, starts, actions, 6), c.free_series(starts, 6)
+    now = _constant_run.cache_info(), _free_series_run.cache_info()
+
+    for before, after in zip(kept, now):
+        assert (after.misses, after.hits) == (before.misses + 1, before.hits + 1), (before, after)
+    for a, b in zip(first, again):
+        assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1])
+    # and it is the rollout it was: a constant action of zero is no control
+    assert _close(constant_action(flow, starts, np.zeros((2, 2)), 6)[0], first[1][0], 1e-12)
+    assert _constant_run(flow, 6, "D", POINT) is _constant_run(flow, 6, "D", POINT)
+
+
 def test_the_flat_baseline_holds_the_runs_mean_action():
     from kolmogorov_training import constant_action, constant_throttle, flat_actions, series_metrics
 

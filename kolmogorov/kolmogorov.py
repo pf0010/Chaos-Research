@@ -45,7 +45,7 @@ across the batch too.
 import os
 import sys
 import types
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 
 # the repository root: where plots/ lives, and where the torch-free Lorenz
@@ -779,8 +779,25 @@ class DyedKolmogorov:
 
 
 def make_flow(measure="D", **kwargs):
-    """The flow a task about `measure` runs on: one carrying a dye for "mix", the plain one otherwise."""
-    return (DyedKolmogorov if measure == "mix" else Kolmogorov)(**kwargs)
+    """The flow a task about `measure` runs on: one carrying a dye for "mix", the plain one otherwise.
+
+    One flow for one configuration, however often it is asked for. What is
+    compiled against a flow -- the baselines' rollouts, a film's uncontrolled
+    frames -- is kept by the flow it was compiled for, so a sweep whose groups
+    share a flow compiles those once rather than once a group. Nothing changes
+    a flow after it is made, which is what makes handing the same one out safe.
+    """
+    if "modes" in kwargs:
+        kwargs["modes"] = tuple(int(k) for k in kwargs["modes"])
+    try:
+        return _flow(measure == "mix", tuple(sorted(kwargs.items())))
+    except TypeError:  # a setting that does not hash: such a flow is simply made afresh
+        return (DyedKolmogorov if measure == "mix" else Kolmogorov)(**kwargs)
+
+
+@lru_cache(maxsize=32)
+def _flow(dyed, settings):
+    return (DyedKolmogorov if dyed else Kolmogorov)(**dict(settings))
 
 
 START_SETS = ("attractor", "preburst")

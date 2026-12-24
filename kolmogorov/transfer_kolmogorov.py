@@ -25,6 +25,7 @@ per donor and recipient), and summary.png.
 
 import argparse
 import csv
+import functools
 import os
 import sys
 import time
@@ -46,31 +47,35 @@ def frozen_laws(controller, states, W, b, measure="D", point=POINT):
     action from the state at every step of its stride, as in the trained run.
     """
     flow = controller.flow
-    q_of = flow.measure_fn(measure, tuple(point))
-    stride = controller.stride
-
-    @jax.jit
-    def run(states, W, b):
-        def lane(s, Wl, bl):
-            def both(s):
-                return jnp.stack([flow.dissipation(s), q_of(s)])
-
-            def window(s, law):
-                Wk, bk = law
-
-                def step(s, _):
-                    s = flow.step(s, controller.action({"W": Wk, "b": bk}, s))
-                    return s, both(s)
-
-                return jax.lax.scan(step, s, None, length=stride)
-
-            _, series = jax.lax.scan(window, s, (Wl, bl))
-            return jnp.concatenate([both(s)[None], series.reshape(-1, 2)])
-
-        return jax.vmap(lane, in_axes=(0, 1, 1))(states, W, b)
-
+    run = _frozen_run(controller, measure, tuple(float(c) for c in point))
     series = np.asarray(run(jnp.asarray(states, flow.cdtype), jnp.asarray(W, flow.dtype), jnp.asarray(b, flow.dtype)))
     return series[..., 0].T, series[..., 1].T
+
+
+@functools.lru_cache(maxsize=8)
+def _frozen_run(controller, measure, point):
+    """frozen_laws' rollout, jitted once for a controller and a measure and kept, where each call made its own."""
+    flow = controller.flow
+    q_of = flow.measure_fn(measure, point)
+    stride = controller.stride
+
+    def lane(s, Wl, bl):
+        def both(s):
+            return jnp.stack([flow.dissipation(s), q_of(s)])
+
+        def window(s, law):
+            Wk, bk = law
+
+            def step(s, _):
+                s = flow.step(s, controller.action({"W": Wk, "b": bk}, s))
+                return s, both(s)
+
+            return jax.lax.scan(step, s, None, length=stride)
+
+        _, series = jax.lax.scan(window, s, (Wl, bl))
+        return jnp.concatenate([both(s)[None], series.reshape(-1, 2)])
+
+    return jax.jit(jax.vmap(lane, in_axes=(0, 1, 1)))
 
 
 def nudge(flow, states, eps, seed=0):

@@ -343,29 +343,56 @@ class Controller:
 
     def free_series(self, states, steps):
         """D and the measure q along `steps` uncontrolled steps from each start: (steps+1, B) each."""
-        flow = self.flow
-
-        @jax.jit
-        def run(states):
-            def lane(s):
-                def both(s):
-                    return jnp.stack([flow.dissipation(s), self._q(s)])
-
-                def body(s, _):
-                    s = flow.step(s, None)
-                    return s, both(s)
-
-                _, series = jax.lax.scan(body, s, None, length=steps)
-                return jnp.concatenate([both(s)[None], series])
-
-            return jax.vmap(lane)(states)
-
+        run = _free_series_run(self.flow, int(steps), self.measure, self.point)
         series = np.asarray(run(states))  # (B, steps+1, 2)
         return series[..., 0].T, series[..., 1].T
 
     def uncontrolled(self, states, steps):
         """D along `steps` uncontrolled steps from each start: (steps+1, B)."""
         return self.free_series(states, steps)[0]
+
+
+# The rollouts a run is set beside -- no control, a constant action -- are jitted once for a flow, a
+# length and a measure and kept, as the film replays below are. Jitted inside the function that calls
+# them they were a new function every call, and so traced and compiled again every call: once for no
+# control and twice a duration for every batch of a sweep, about a second each on a cpu and more on a
+# GPU, for a rollout that had not changed.
+
+
+@functools.lru_cache(maxsize=32)
+def _free_series_run(flow, steps, measure, point):
+    q_of = flow.measure_fn(measure, point)
+
+    def lane(s):
+        def both(s):
+            return jnp.stack([flow.dissipation(s), q_of(s)])
+
+        def body(s, _):
+            s = flow.step(s, None)
+            return s, both(s)
+
+        _, series = jax.lax.scan(body, s, None, length=steps)
+        return jnp.concatenate([both(s)[None], series])
+
+    return jax.jit(jax.vmap(lane))
+
+
+@functools.lru_cache(maxsize=32)
+def _constant_run(flow, steps, measure, point):
+    q_of = flow.measure_fn(measure, point)
+
+    def lane(s, a):
+        def both(s):
+            return jnp.stack([flow.dissipation(s), q_of(s)])
+
+        def body(s, _):
+            s = flow.step(s, a)
+            return s, both(s)
+
+        _, series = jax.lax.scan(body, s, None, length=steps)
+        return jnp.concatenate([both(s)[None], series])
+
+    return jax.jit(jax.vmap(lane))
 
 
 class KolmogorovRun(NamedTuple):
@@ -1073,23 +1100,7 @@ def constant_action(flow, states, actions, steps, measure="D", point=POINT):
     """D and the measure q along `steps` steps under a constant action per lane: (steps+1, B) each.
 
     `actions` is (B, m), one amplitude for each mode `flow` actuates."""
-    q_of = flow.measure_fn(measure, tuple(point))
-
-    @jax.jit
-    def run(states, actions):
-        def lane(s, a):
-            def both(s):
-                return jnp.stack([flow.dissipation(s), q_of(s)])
-
-            def body(s, _):
-                s = flow.step(s, a)
-                return s, both(s)
-
-            _, series = jax.lax.scan(body, s, None, length=steps)
-            return jnp.concatenate([both(s)[None], series])
-
-        return jax.vmap(lane)(states, actions)
-
+    run = _constant_run(flow, int(steps), measure, tuple(float(c) for c in point))
     actions = jnp.asarray(np.asarray(actions, dtype=float).reshape(len(states), flow.num_modes), flow.dtype)
     series = np.asarray(run(jnp.asarray(states, flow.cdtype), actions))
     return series[..., 0].T, series[..., 1].T

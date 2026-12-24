@@ -29,6 +29,7 @@ Writes, under -o:
 
 import argparse
 import csv
+import functools
 import glob
 import json
 import os
@@ -50,26 +51,30 @@ def replay_actions(flow, states, actions, measure="D", point=POINT):
     `actions` is (steps, B, m), the action held over each step for each lane,
     for the modes `flow` actuates. No feedback: the schedule is applied as given.
     """
-    q_of = flow.measure_fn(measure, tuple(point))
-
-    @jax.jit
-    def run(states, actions):
-        def lane(s, a_seq):
-            def both(s):
-                return jnp.stack([flow.dissipation(s), q_of(s)])
-
-            def body(s, a):
-                s = flow.step(s, a)
-                return s, both(s)
-
-            _, series = jax.lax.scan(body, s, a_seq)
-            return jnp.concatenate([both(s)[None], series])
-
-        return jax.vmap(lane, in_axes=(0, 1))(states, actions)
-
+    run = _replay_run(flow, measure, tuple(float(c) for c in point))
     actions = jnp.asarray(np.asarray(actions, dtype=float), flow.dtype)
     series = np.asarray(run(jnp.asarray(states, flow.cdtype), actions))
     return series[..., 0].T, series[..., 1].T
+
+
+@functools.lru_cache(maxsize=16)
+def _replay_run(flow, measure, point):
+    """replay_actions' rollout, jitted once for a flow and a measure and kept: settings that share a flow
+    (make_flow hands the same one out) share the compile, where each call used to make its own."""
+    q_of = flow.measure_fn(measure, point)
+
+    def lane(s, a_seq):
+        def both(s):
+            return jnp.stack([flow.dissipation(s), q_of(s)])
+
+        def body(s, a):
+            s = flow.step(s, a)
+            return s, both(s)
+
+        _, series = jax.lax.scan(body, s, a_seq)
+        return jnp.concatenate([both(s)[None], series])
+
+    return jax.jit(jax.vmap(lane, in_axes=(0, 1)))
 
 
 def read_lanes(sweep):

@@ -118,8 +118,15 @@ from kolmogorov_training import (
 def uncontrolled_states_at(flow, start, step_indices):
     """The flow's picture (ω, or its dye) at the given step indices, uncontrolled from `start`."""
     out, state, at = [], start, 0
+    # the stills are evenly spaced, so one compiled hop serves them all: jitted afresh for each, it was
+    # compiled for each
+    hops = {}
     for k in step_indices:
-        state = jax.jit(lambda s, n=int(k - at): flow.rollout(s, n))(state) if k > at else state
+        n = int(k - at)
+        if n > 0:
+            if n not in hops:
+                hops[n] = jax.jit(lambda s, n=n: flow.rollout(s, n))
+            state = hops[n](state)
         at = k
         out.append(np.asarray(flow.picture(state)))
     return np.stack(out)
